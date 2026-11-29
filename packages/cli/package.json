@@ -1,11 +1,35 @@
 {
   "name": "kanon",
   "version": "0.1.0",
-  "private": true,
+  "description": "Keep AI coding agents faithful to your existing design system.",
+  "keywords": [
+    "ai-agents",
+    "design-system",
+    "lightningcss",
+    "linter",
+    "oxc",
+    "sarif",
+    "shadcn",
+    "tailwind"
+  ],
+  "homepage": "https://github.com/T4HD3R/kanon",
+  "bugs": {
+    "url": "https://github.com/T4HD3R/kanon/issues"
+  },
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/T4HD3R/kanon.git",
+    "directory": "packages/cli"
+  },
   "bin": {
     "kanon": "./dist/cli.js"
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "type": "module",
   "exports": {
     ".": {
@@ -13,14 +37,26 @@
       "import": "./dist/index.js"
     }
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@kanon/core": "workspace:*",
-    "@kanon/scanner": "workspace:*",
     "commander": "^15.1.0",
-    "picocolors": "^1.1.1"
+    "lightningcss": "^1.33.0",
+    "oxc-parser": "^0.160.0",
+    "picocolors": "^1.1.1",
+    "tinyglobby": "^0.2.17",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@kanon/core": "workspace:*",
+    "@kanon/scanner": "workspace:*"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }

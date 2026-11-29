@@ -11,4 +11,9 @@ export default defineConfig({
   target: "node22",
   dts: true,
   clean: true,
+  deps: {
+    alwaysBundle: ["@kanon/core", "@kanon/scanner"],
+    onlyBundle: false,
+  },
+  copy: [{ from: "../../skills/kanon/SKILL.md", to: "dist/skills/kanon" }],
 });
