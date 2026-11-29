@@ -15,7 +15,7 @@ Engineering contract for AI coding agents and human contributors working on **Ka
 
 Do not introduce redundant libraries outside this stack without explicit approval:
 
-- **Monorepo & quality**: `pnpm` (v12+), `turbo`, `typescript` (strict, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`), `oxlint`, `oxfmt`, `vitest`, `knip`, `lefthook`, `tsdown`
+- **Monorepo & quality**: `pnpm` (v12+), `turbo`, `typescript` (strict, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`), `oxlint`, `oxfmt`, `vitest`, `knip`, `lefthook`, `tsdown`, `@changesets/cli`
 - **High-performance scanning core** (`packages/scanner`): `tinyglobby` (`fdir`), `oxc-parser` (Rust NAPI), `lightningcss` (Rust NAPI)
 - **Schemas & contracts** (`packages/core`): `zod` v4
 - **CLI** (`packages/cli`): `commander`, `picocolors`

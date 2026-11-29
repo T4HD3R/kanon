@@ -21,9 +21,14 @@
     "format:check": "oxfmt --check",
     "knip": "knip",
     "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm knip",
+    "pack:smoke": "node scripts/verify-pack.mjs",
+    "changeset": "changeset",
+    "version-packages": "changeset version",
+    "release": "pnpm build && pnpm pack:smoke && changeset publish",
     "prepare": "lefthook install"
   },
   "devDependencies": {
+    "@changesets/cli": "^3.1.0",
     "@types/node": "^24.0.0",
     "knip": "^6.47.0",
     "lefthook": "^2.2.2",

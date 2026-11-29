@@ -1,0 +1,69 @@
+# Copy this file to `.github/workflows/kanon.yml` in your repository.
+# Uploads Kanon findings as SARIF 2.1.0 to GitHub Code Scanning so violations
+# appear inline on Pull Request diffs while failing CI only on provable errors.
+name: Kanon Design System Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  kanon:
+    name: Kanon Check (SARIF)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run Kanon check (SARIF)
+        id: kanon
+        continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          # Set KANON_CWD to a subdirectory (e.g. "apps/web") in monorepos,
+          # and pass matching `checkout_path` to upload-sarif below.
+          KANON_CWD: "."
+        run: |
+          args=(check --cwd "$KANON_CWD" --sarif)
+          # Optional: uncomment to scope PR checks strictly to changed files:
+          # if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+          #   args+=(--changed "origin/$BASE_REF")
+          # fi
+
+          set +e
+          npx --yes kanon@latest "${args[@]}" > kanon.sarif
+          status=$?
+          set -e
+
+          if [ -s kanon.sarif ]; then
+            echo "has_sarif=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_sarif=false" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always() && steps.kanon.outputs.has_sarif == 'true'
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: kanon.sarif
+          category: kanon
+          # In monorepos where KANON_CWD is e.g. "apps/web", set:
+          # checkout_path: apps/web
+
+      - name: Fail job on provable Kanon errors
+        if: steps.kanon.outcome == 'failure'
+        run: |
+          echo "Kanon reported one or more provable errors. See SARIF annotations or run 'npx kanon check'."
+          exit 1
