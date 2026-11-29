@@ -39,24 +39,38 @@ export const KanonConfigSchema = z.object({
   root: z.string().default("."),
   uiDir: z.string().default("src/components/ui"),
   cssEntry: z.string().default("src/styles/global.css"),
-  include: z.array(z.string()).default(["src/**/*.{ts,tsx,astro}"]),
-  exclude: z.array(z.string()).default(["**/*.test.*", "**/*.stories.*", "**/dist/**"]),
+  designDoc: z.string().default("DESIGN.md"),
+  include: z.array(z.string()).default(["src/**/*.{ts,tsx,js,jsx,astro}"]),
+  exclude: z
+    .array(z.string())
+    .default([
+      "**/*.test.*",
+      "**/*.spec.*",
+      "**/*.stories.*",
+      "**/dist/**",
+      "**/node_modules/**",
+      "src/components/charts/**",
+    ]),
   rules: z
     .object({
       unusedPrimitives: RuleSeveritySchema.default("warn"),
       shadowUi: RuleSeveritySchema.default("error"),
       tokenDrift: RuleSeveritySchema.default("error"),
       repeatedArbitraryValues: RuleSeveritySchema.default("warn"),
-      missingStateMatrix: RuleSeveritySchema.default("error"),
+      arbitraryValueMinCount: z.number().int().min(2).default(5),
+      missingStateMatrix: RuleSeveritySchema.default("warn"),
       godViewMaxLines: z.number().int().positive().default(400),
+      maxUseStatePerComponent: z.number().int().min(3).default(5),
     })
     .default({
       unusedPrimitives: "warn",
       shadowUi: "error",
       tokenDrift: "error",
       repeatedArbitraryValues: "warn",
-      missingStateMatrix: "error",
+      arbitraryValueMinCount: 5,
+      missingStateMatrix: "warn",
       godViewMaxLines: 400,
+      maxUseStatePerComponent: 5,
     }),
   assets: z
     .object({
@@ -118,6 +132,71 @@ export const AssetManifestSchema = z.object({
   assets: z.array(AssetRecordSchema).default([]),
 });
 export type AssetManifest = z.infer<typeof AssetManifestSchema>;
+
+export const PrimitiveRecordSchema = z.object({
+  name: z.string().min(1),
+  file: z.string().min(1),
+  exports: z.array(z.string()),
+  variants: z.array(z.string()),
+  usageCount: z.number().int().nonnegative(),
+});
+export type PrimitiveRecord = z.infer<typeof PrimitiveRecordSchema>;
+
+export const CssTokenRecordSchema = z.object({
+  name: z.string().min(1),
+  lightValue: z.string().optional(),
+  darkValue: z.string().optional(),
+  themeMapped: z.boolean(),
+});
+export type CssTokenRecord = z.infer<typeof CssTokenRecordSchema>;
+
+export const DocTokenRecordSchema = z.object({
+  name: z.string().min(1),
+  file: z.string().min(1),
+  lightValue: z.string().optional(),
+});
+export type DocTokenRecord = z.infer<typeof DocTokenRecordSchema>;
+
+export const CustomCssClassRecordSchema = z.object({
+  className: z.string().min(1),
+  file: z.string().min(1),
+  usageCount: z.number().int().nonnegative(),
+  matchedPrimitive: z.string().optional(),
+});
+export type CustomCssClassRecord = z.infer<typeof CustomCssClassRecordSchema>;
+
+export const ArbitraryValueRecordSchema = z.object({
+  value: z.string().min(1),
+  count: z.number().int().positive(),
+  files: z.array(z.string()),
+});
+export type ArbitraryValueRecord = z.infer<typeof ArbitraryValueRecordSchema>;
+
+export const ScannedFileRecordSchema = z.object({
+  file: z.string().min(1),
+  lines: z.number().int().nonnegative(),
+  uiImports: z.array(z.string()),
+  rawInteractiveTags: z.record(z.string(), z.number().int().nonnegative()),
+  useStateCount: z.number().int().nonnegative(),
+  inlineStyleCount: z.number().int().nonnegative(),
+});
+export type ScannedFileRecord = z.infer<typeof ScannedFileRecordSchema>;
+
+export const InventorySchema = z.object({
+  version: z.literal(1),
+  scannedAt: z.string().datetime(),
+  root: z.string().min(1),
+  durationMs: z.number().nonnegative(),
+  cssEntry: z.string().optional(),
+  designDoc: z.string().optional(),
+  primitives: z.array(PrimitiveRecordSchema),
+  cssTokens: z.array(CssTokenRecordSchema),
+  docTokens: z.array(DocTokenRecordSchema),
+  customCssClasses: z.array(CustomCssClassRecordSchema),
+  arbitraryValues: z.array(ArbitraryValueRecordSchema),
+  files: z.array(ScannedFileRecordSchema),
+});
+export type Inventory = z.infer<typeof InventorySchema>;
 
 export const DiagnosticSchema = z.object({
   ruleId: z.string().min(1),
