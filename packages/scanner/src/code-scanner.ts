@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { PrimitiveRecord, ScannedFileRecord, TokenReferenceRecord } from "@kanon/core";
 import { parseSync, Visitor } from "oxc-parser";
+import { buildLineIndex, offsetToLine, stripCommentsPreservingLines } from "./line-index.js";
 
 const RAW_INTERACTIVE_TAGS = new Set(["button", "input", "select", "textarea", "table"]);
 const ARBITRARY_TW_REGEX =
@@ -13,29 +14,40 @@ function normalizeRelPath(rootDir: string, absPath: string): string {
   return path.relative(rootDir, absPath).replace(/\\/g, "/");
 }
 
-function splitAstroFile(source: string): { frontmatter: string; template: string } {
+function splitAstroFile(source: string): {
+  frontmatter: string;
+  template: string;
+  templateOffset: number;
+} {
   const match = source.match(/^---\r?\n([\s\S]*?)\r?\n---/);
   if (!match) {
-    return { frontmatter: "", template: source };
+    return { frontmatter: "", template: source, templateOffset: 0 };
   }
   return {
     frontmatter: match[1] ?? "",
     template: source.slice(match[0].length),
+    templateOffset: match[0].length,
   };
 }
 
 function extractCvaVariants(
   sourceText: string,
   filename: string,
+  lineStarts: readonly number[],
 ): {
   exports: string[];
   variants: string[];
+  firstExportLine: number;
 } {
   const parsed = parseSync(filename, sourceText);
   const exports = new Set<string>();
   const variants = new Set<string>();
+  let firstExportLine = 1;
 
   for (const exp of parsed.module.staticExports) {
+    if (firstExportLine === 1) {
+      firstExportLine = offsetToLine(lineStarts, exp.start);
+    }
     for (const entry of exp.entries) {
       if (entry.exportName.name) {
         exports.add(entry.exportName.name);
@@ -97,6 +109,7 @@ function extractCvaVariants(
   return {
     exports: [...exports].toSorted(),
     variants: [...variants].toSorted(),
+    firstExportLine,
   };
 }
 
@@ -110,15 +123,17 @@ export interface PrimitiveScanResult {
  */
 export function scanPrimitiveFile(rootDir: string, absPath: string): PrimitiveScanResult {
   const source = readFileSync(absPath, "utf8");
+  const lineStarts = buildLineIndex(source);
   const relPath = normalizeRelPath(rootDir, absPath);
   const name = path.basename(absPath, path.extname(absPath));
-  const { exports, variants } = extractCvaVariants(source, absPath);
+  const { exports, variants, firstExportLine } = extractCvaVariants(source, absPath, lineStarts);
   const definedInlineTokens = extractInlineTokenAssignments(source);
 
   return {
     record: {
       name,
       file: relPath,
+      line: firstExportLine,
       exports,
       variants,
       usageCount: 0,
@@ -127,17 +142,21 @@ export function scanPrimitiveFile(rootDir: string, absPath: string): PrimitiveSc
   };
 }
 
+interface LocatedMatch {
+  value: string;
+  line: number;
+}
+
 export interface FileScanContribution {
   record: ScannedFileRecord;
-  arbitraryValues: string[];
-  classTokens: string[];
+  arbitraryValues: LocatedMatch[];
+  classTokens: LocatedMatch[];
   tokenReferences: TokenReferenceRecord[];
   definedInlineTokens: string[];
 }
 
 function extractInlineTokenAssignments(source: string): string[] {
   const found = new Set<string>();
-  // Matches JSX style objects (`"--progress": value`) or inline style strings (`--progress: 50%`)
   for (const match of source.matchAll(/["'](--[a-zA-Z0-9_-]+)["']\s*:/g)) {
     if (match[1]) {
       found.add(match[1]);
@@ -151,35 +170,56 @@ function extractInlineTokenAssignments(source: string): string[] {
   return [...found];
 }
 
-function extractSourceTokenReferences(source: string, relPath: string): TokenReferenceRecord[] {
-  const counts = new Map<string, number>();
-  // Strip line/block comments before scanning var(--x)
-  const cleaned = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+function extractSourceTokenReferences(
+  source: string,
+  relPath: string,
+  lineStarts: readonly number[],
+): TokenReferenceRecord[] {
+  const byToken = new Map<string, number[]>();
+  const cleaned = stripCommentsPreservingLines(source, true);
+
+  const pushRef = (token: string, offset: number) => {
+    const line = offsetToLine(lineStarts, offset);
+    const list = byToken.get(token) ?? [];
+    list.push(line);
+    byToken.set(token, list);
+  };
 
   for (const match of cleaned.matchAll(/\bvar\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
     if (match[1]) {
-      counts.set(match[1], (counts.get(match[1]) ?? 0) + 1);
+      pushRef(match[1], match.index ?? 0);
     }
   }
   for (const match of cleaned.matchAll(TW_V4_VAR_SHORTHAND_REGEX)) {
     if (match[1]) {
-      counts.set(match[1], (counts.get(match[1]) ?? 0) + 1);
+      pushRef(match[1], match.index ?? 0);
     }
   }
 
-  return [...counts.entries()]
-    .map(([token, count]) => ({ token, file: relPath, count }))
-    .toSorted((a, b) => a.token.localeCompare(b.token));
+  return [...byToken.entries()]
+    .map(([token, lines]) => ({
+      token,
+      file: relPath,
+      line: lines[0] ?? 1,
+      lines,
+      count: lines.length,
+    }))
+    .toSorted((a, b) => a.line - b.line || a.token.localeCompare(b.token));
 }
 
-function extractClassTokensFromMarkup(markup: string): string[] {
-  const tokens: string[] = [];
+function extractClassTokensFromMarkup(
+  markup: string,
+  baseOffset: number,
+  lineStarts: readonly number[],
+): LocatedMatch[] {
+  const tokens: LocatedMatch[] = [];
   const attrRegex = /\bclass(?:Name)?\s*=\s*(?:"([^"]*)"|'([^']*)'|\{`([^`]*)`\})/g;
   for (const match of markup.matchAll(attrRegex)) {
     const raw = match[1] ?? match[2] ?? match[3] ?? "";
+    const line = offsetToLine(lineStarts, baseOffset + (match.index ?? 0));
     for (const part of raw.split(/\s+/)) {
       if (part.length > 0 && !part.includes("${")) {
-        tokens.push(part);
+        tokens.push({ value: part, line });
       }
     }
   }
@@ -203,7 +243,7 @@ function extractUiImportName(specifier: string, uiDirNorm: string): string | und
 }
 
 /**
- * Scans a business source file (.ts/.tsx/.js/.jsx/.astro) with oxc-parser.
+ * Scans a business source file (.ts/.tsx/.js/.jsx/.astro) with oxc-parser and exact line mapping.
  */
 export function scanSourceFile(
   rootDir: string,
@@ -212,24 +252,30 @@ export function scanSourceFile(
   knownPrimitives: ReadonlySet<string>,
 ): FileScanContribution {
   const source = readFileSync(absPath, "utf8");
+  const lineStarts = buildLineIndex(source);
   const relPath = normalizeRelPath(rootDir, absPath);
-  const lines = source.length === 0 ? 0 : source.split(/\r?\n/).length;
+  const lines = source.length === 0 ? 0 : lineStarts.length;
   const isAstro = absPath.endsWith(".astro");
 
   const uiImports = new Set<string>();
   const rawInteractiveTags: Record<string, number> = {};
+  const rawInteractiveTagLines: Record<string, number[]> = {};
   let useStateCount = 0;
+  let firstUseStateLine: number | undefined;
   let inlineStyleCount = 0;
-  const classTokens: string[] = [];
+  const classTokens: LocatedMatch[] = [];
 
-  const recordRawTag = (tag: string) => {
+  const recordRawTag = (tag: string, offset: number) => {
     if (RAW_INTERACTIVE_TAGS.has(tag)) {
       rawInteractiveTags[tag] = (rawInteractiveTags[tag] ?? 0) + 1;
+      const list = rawInteractiveTagLines[tag] ?? [];
+      list.push(offsetToLine(lineStarts, offset));
+      rawInteractiveTagLines[tag] = list;
     }
   };
 
   if (isAstro) {
-    const { frontmatter, template } = splitAstroFile(source);
+    const { frontmatter, template, templateOffset } = splitAstroFile(source);
     if (frontmatter.trim().length > 0) {
       const parsed = parseSync(`${absPath}.ts`, frontmatter);
       for (const imp of parsed.module.staticImports) {
@@ -241,11 +287,11 @@ export function scanSourceFile(
     }
     for (const match of template.matchAll(/<(button|input|select|textarea|table)\b/g)) {
       if (match[1]) {
-        recordRawTag(match[1]);
+        recordRawTag(match[1], templateOffset + (match.index ?? 0));
       }
     }
     inlineStyleCount = [...template.matchAll(/\bstyle\s*=\s*["'{]/g)].length;
-    classTokens.push(...extractClassTokensFromMarkup(template));
+    classTokens.push(...extractClassTokensFromMarkup(template, templateOffset, lineStarts));
   } else {
     const parsed = parseSync(absPath, source);
     for (const imp of parsed.module.staticImports) {
@@ -257,19 +303,21 @@ export function scanSourceFile(
 
     const visitor = new Visitor({
       CallExpression(node) {
-        if (node.callee.type === "Identifier" && node.callee.name === "useState") {
+        const isUseState =
+          (node.callee.type === "Identifier" && node.callee.name === "useState") ||
+          (node.callee.type === "MemberExpression" &&
+            node.callee.property.type === "Identifier" &&
+            node.callee.property.name === "useState");
+        if (isUseState) {
           useStateCount += 1;
-        } else if (
-          node.callee.type === "MemberExpression" &&
-          node.callee.property.type === "Identifier" &&
-          node.callee.property.name === "useState"
-        ) {
-          useStateCount += 1;
+          if (firstUseStateLine === undefined) {
+            firstUseStateLine = offsetToLine(lineStarts, node.start);
+          }
         }
       },
       JSXOpeningElement(node) {
         if (node.name.type === "JSXIdentifier") {
-          recordRawTag(node.name.name);
+          recordRawTag(node.name.name, node.start);
         }
         for (const attr of node.attributes) {
           if (attr.type !== "JSXAttribute" || attr.name.type !== "JSXIdentifier") {
@@ -278,23 +326,22 @@ export function scanSourceFile(
           if (attr.name.name === "style") {
             inlineStyleCount += 1;
           }
-          if (attr.name.name === "className" || attr.name.name === "class") {
-            if (attr.value?.type === "Literal" && typeof attr.value.value === "string") {
-              for (const part of attr.value.value.split(/\s+/)) {
-                if (part) {
-                  classTokens.push(part);
-                }
-              }
-            }
-          }
         }
       },
     });
     visitor.visit(parsed.program);
-    classTokens.push(...extractClassTokensFromMarkup(source));
+    // Extract class/className tokens once from source with exact lines (covers literals and template literals)
+    classTokens.push(...extractClassTokensFromMarkup(source, 0, lineStarts));
   }
 
-  const arbitraryValues = [...source.matchAll(ARBITRARY_TW_REGEX)].map((m) => m[0]);
+  const cleanedForArb = stripCommentsPreservingLines(source, !isAstro);
+  const arbitraryValues: LocatedMatch[] = [];
+  for (const match of cleanedForArb.matchAll(ARBITRARY_TW_REGEX)) {
+    arbitraryValues.push({
+      value: match[0],
+      line: offsetToLine(lineStarts, match.index ?? 0),
+    });
+  }
 
   return {
     record: {
@@ -302,12 +349,14 @@ export function scanSourceFile(
       lines,
       uiImports: [...uiImports].toSorted(),
       rawInteractiveTags,
+      rawInteractiveTagLines,
       useStateCount,
+      ...(firstUseStateLine !== undefined ? { firstUseStateLine } : {}),
       inlineStyleCount,
     },
     arbitraryValues,
     classTokens,
-    tokenReferences: extractSourceTokenReferences(source, relPath),
+    tokenReferences: extractSourceTokenReferences(source, relPath, lineStarts),
     definedInlineTokens: extractInlineTokenAssignments(source),
   };
 }

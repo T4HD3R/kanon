@@ -4,6 +4,8 @@ import process from "node:process";
 import {
   type Baseline,
   BaselineSchema,
+  CHECK_REPORT_SCHEMA_VERSION,
+  type CheckReport,
   type Diagnostic,
   KANON_PATHS,
   type KanonConfig,
@@ -14,6 +16,7 @@ import {
   type BaselineDiff,
   createBaseline,
   renderHtmlReport,
+  renderSarifReport,
   scanRepository,
 } from "@kanon/scanner";
 import { Command } from "commander";
@@ -63,8 +66,22 @@ function formatDiagnostics(diagnostics: readonly Diagnostic[]): void {
       sev === "error" ? pc.red("ERROR") : sev === "warn" ? pc.yellow("WARN") : pc.blue("ADVISORY");
     console.log(`\n${badge} ${pc.bold(ruleId)} ${pc.dim(`(${items.length})`)}`);
     for (const item of items) {
-      console.log(`  ${pc.cyan(item.file)} — ${item.message}`);
-      if (item.suggestion) {
+      console.log(`  ${pc.cyan(`${item.file}:${item.line}`)} — ${item.message}`);
+      if (item.locations && item.locations.length > 1) {
+        const preview = item.locations
+          .slice(0, 5)
+          .map((loc) => `${loc.file}:${loc.line}`)
+          .join(", ");
+        const more =
+          item.locations.length > 5
+            ? ` (+${item.locations.length - 5} more in --json/--sarif)`
+            : "";
+        console.log(`    ${pc.dim(`Locations (${item.locations.length}): ${preview}${more}`)}`);
+      }
+      if (item.fix) {
+        const cmdPart = item.fix.command ? `${pc.green(item.fix.command)} — ` : "";
+        console.log(`    ${pc.dim("→ Fix:")} ${cmdPart}${pc.dim(item.fix.summary)}`);
+      } else if (item.suggestion) {
         console.log(`    ${pc.dim(`→ ${item.suggestion}`)}`);
       }
     }
@@ -162,7 +179,8 @@ export function createProgram(): Command {
     .option("--update-baseline", "Freeze current findings into .kanon/baseline.json", false)
     .option("--no-baseline", "Ignore .kanon/baseline.json and report all findings")
     .option("--html <path>", "Write a self-contained HTML report to the given path")
-    .option("--json", "Output structured diagnostics JSON", false)
+    .option("--json", "Output versioned machine-readable JSON (schemaVersion: 1)", false)
+    .option("--sarif", "Output standard SARIF 2.1.0 JSON", false)
     .action(
       async (options: {
         cwd: string;
@@ -170,6 +188,7 @@ export function createProgram(): Command {
         baseline: boolean;
         html?: string;
         json: boolean;
+        sarif: boolean;
       }) => {
         const absCwd = path.resolve(options.cwd);
         const config = loadConfig(absCwd);
@@ -210,30 +229,39 @@ export function createProgram(): Command {
         const errCount = activeDiagnostics.filter((d) => d.severity === "error").length;
         const warnCount = activeDiagnostics.filter((d) => d.severity === "warn").length;
         const advCount = activeDiagnostics.filter((d) => d.severity === "advisory").length;
+        const usedPrims = inventory.primitives.filter((p) => p.usageCount > 0).length;
 
-        if (options.json) {
-          console.log(
-            JSON.stringify(
-              {
-                root: inventory.root,
-                durationMs: inventory.durationMs,
-                errors: errCount,
-                warnings: warnCount,
-                advisories: advCount,
-                ...(baselineDiff
-                  ? {
-                      baselined: baselineDiff.baselined.length,
-                      resolved: baselineDiff.resolved.length,
-                    }
-                  : {}),
-                diagnostics: activeDiagnostics,
-              },
-              null,
-              2,
-            ),
-          );
+        const report: CheckReport = {
+          schemaVersion: CHECK_REPORT_SCHEMA_VERSION,
+          tool: {
+            name: "kanon",
+            version: CLI_VERSION,
+          },
+          root: inventory.root,
+          durationMs: inventory.durationMs,
+          summary: {
+            files: inventory.files.length,
+            primitivesUsed: usedPrims,
+            primitivesTotal: inventory.primitives.length,
+            cssTokens: inventory.cssTokens.length,
+            errors: errCount,
+            warnings: warnCount,
+            advisories: advCount,
+            ...(baselineDiff
+              ? {
+                  baselined: baselineDiff.baselined.length,
+                  resolved: baselineDiff.resolved.length,
+                }
+              : {}),
+          },
+          diagnostics: activeDiagnostics,
+        };
+
+        if (options.sarif) {
+          console.log(JSON.stringify(renderSarifReport(report), null, 2));
+        } else if (options.json) {
+          console.log(JSON.stringify(report, null, 2));
         } else {
-          const usedPrims = inventory.primitives.filter((p) => p.usageCount > 0).length;
           console.log(
             `${pc.bold("kanon check")} ${pc.dim(`(${inventory.durationMs}ms)`)} — ${inventory.files.length} files · ${usedPrims}/${inventory.primitives.length} primitives used · ${inventory.cssTokens.length} CSS tokens`,
           );

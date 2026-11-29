@@ -1,9 +1,15 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { KanonConfigSchema } from "@kanon/core";
+import { CHECK_REPORT_SCHEMA_VERSION, CheckReportSchema, KanonConfigSchema } from "@kanon/core";
 import { afterEach, describe, expect, it } from "vitest";
-import { applyBaseline, createBaseline, renderHtmlReport, scanRepository } from "./index.js";
+import {
+  applyBaseline,
+  createBaseline,
+  renderHtmlReport,
+  renderSarifReport,
+  scanRepository,
+} from "./index.js";
 
 const tempDirs: string[] = [];
 
@@ -75,7 +81,7 @@ describe("@kanon/scanner", () => {
     expect(result.contextMarkdown).toContain("# Kanon Design System Context");
   });
 
-  it("enforces 3-tier severity: provable errors vs governance warnings vs agent advisories", async () => {
+  it("merges token-drift, reports exact file:line locations, actionable fixes, and valid SARIF 2.1.0", async () => {
     const repo = createFixtureRepo({
       "DESIGN.md": [
         "| Token | Light Value |",
@@ -113,28 +119,84 @@ describe("@kanon/scanner", () => {
     const config = KanonConfigSchema.parse({});
     const result = await scanRepository(repo, config);
 
-    const byRule = new Map(result.diagnostics.map((d) => [d.ruleId, d.severity]));
-    expect(byRule.get("kanon/token-drift")).toBe("error");
-    expect(byRule.get("kanon/undefined-token")).toBe("error");
-    expect(byRule.get("kanon/shadow-ui")).toBe("warn");
-    expect(byRule.get("kanon/unused-primitive")).toBe("warn");
-    expect(byRule.get("kanon/repeated-arbitrary-value")).toBe("warn");
-    expect(byRule.get("kanon/state-soup")).toBe("advisory");
+    // Token drift is merged into ONE diagnostic with all drifted locations + runnable fix command
+    const tokenDrifts = result.diagnostics.filter((d) => d.ruleId === "kanon/token-drift");
+    expect(tokenDrifts).toHaveLength(1);
+    expect(tokenDrifts[0]?.line).toBe(3);
+    expect(tokenDrifts[0]?.locations).toEqual([
+      { file: "DESIGN.md", line: 3 },
+      { file: "DESIGN.md", line: 4 },
+    ]);
+    expect(tokenDrifts[0]?.fix?.command).toBe("kanon scan --write");
 
+    // Repeated arbitrary value lists EVERY file:line location (all 5 lines)
+    const arbDiag = result.diagnostics.find((d) => d.ruleId === "kanon/repeated-arbitrary-value");
+    expect(arbDiag?.line).toBe(6);
+    expect(arbDiag?.locations).toEqual([
+      { file: "src/views/Dashboard.tsx", line: 6 },
+      { file: "src/views/Dashboard.tsx", line: 7 },
+      { file: "src/views/Dashboard.tsx", line: 8 },
+      { file: "src/views/Dashboard.tsx", line: 9 },
+      { file: "src/views/Dashboard.tsx", line: 10 },
+    ]);
+
+    // Shadow UI includes CSS declaration line, all usage lines, and direct replacement fix
+    const shadowPanel = result.diagnostics.find(
+      (d) => d.fingerprint === "kanon/shadow-ui::src/styles/global.css::.cf-panel",
+    );
+    expect(shadowPanel?.line).toBe(5);
+    expect(shadowPanel?.locations).toHaveLength(3);
+    expect(shadowPanel?.fix?.replacement).toBe("<Card>");
+
+    // Undefined tokens include exact line numbers
     const undefinedTokens = result.diagnostics
       .filter((d) => d.ruleId === "kanon/undefined-token")
-      .map((d) => d.fingerprint);
+      .map((d) => ({ file: d.file, line: d.line, fp: d.fingerprint }));
     expect(undefinedTokens).toEqual([
-      "kanon/undefined-token::src/styles/global.css::--missing-border",
-      "kanon/undefined-token::src/views/Dashboard.tsx::--ghost-surface",
+      {
+        file: "src/styles/global.css",
+        line: 5,
+        fp: "kanon/undefined-token::src/styles/global.css::--missing-border",
+      },
+      {
+        file: "src/views/Dashboard.tsx",
+        line: 6,
+        fp: "kanon/undefined-token::src/views/Dashboard.tsx::--ghost-surface",
+      },
     ]);
+
+    // Validate versioned CheckReportSchema + SARIF 2.1.0 + HTML line rendering
+    const report = CheckReportSchema.parse({
+      schemaVersion: CHECK_REPORT_SCHEMA_VERSION,
+      tool: { name: "kanon", version: "0.1.0" },
+      root: result.inventory.root,
+      durationMs: result.inventory.durationMs,
+      summary: {
+        files: result.inventory.files.length,
+        primitivesUsed: 0,
+        primitivesTotal: 2,
+        cssTokens: result.inventory.cssTokens.length,
+        errors: result.diagnostics.filter((d) => d.severity === "error").length,
+        warnings: result.diagnostics.filter((d) => d.severity === "warn").length,
+        advisories: result.diagnostics.filter((d) => d.severity === "advisory").length,
+      },
+      diagnostics: result.diagnostics,
+    });
+
+    const sarif = renderSarifReport(report);
+    expect(sarif.version).toBe("2.1.0");
+    expect(sarif.runs[0]?.results.length).toBe(result.diagnostics.length);
+    const sarifArb = sarif.runs[0]?.results.find(
+      (r) => r.ruleId === "kanon/repeated-arbitrary-value",
+    );
+    expect(sarifArb?.relatedLocations).toHaveLength(5);
 
     const html = renderHtmlReport({
       inventory: result.inventory,
       diagnostics: result.diagnostics,
     });
-    expect(html).toContain("Kanon Design System Report");
-    expect(html).toContain("kanon/undefined-token");
+    expect(html).toContain("DESIGN.md:3");
+    expect(html).toContain("kanon scan --write");
   });
 
   it("freezes legacy debt with baseline and reports only new regressions and resolved debt", () => {
@@ -143,13 +205,15 @@ describe("@kanon/scanner", () => {
         ruleId: "kanon/token-drift",
         severity: "error" as const,
         file: "DESIGN.md",
-        fingerprint: "kanon/token-drift::DESIGN.md::--primary",
+        line: 3,
+        fingerprint: "kanon/token-drift::DESIGN.md",
         message: "Drifted",
       },
       {
         ruleId: "kanon/shadow-ui",
         severity: "warn" as const,
         file: "src/styles/global.css",
+        line: 5,
         fingerprint: "kanon/shadow-ui::src/styles/global.css::.cf-panel",
         message: "Shadow",
       },
@@ -162,6 +226,7 @@ describe("@kanon/scanner", () => {
         ruleId: "kanon/undefined-token",
         severity: "error" as const,
         file: "src/App.tsx",
+        line: 12,
         fingerprint: "kanon/undefined-token::src/App.tsx::--nope",
         message: "Undefined",
       },
@@ -171,9 +236,7 @@ describe("@kanon/scanner", () => {
     expect(diff.active.map((d) => d.fingerprint)).toEqual([
       "kanon/undefined-token::src/App.tsx::--nope",
     ]);
-    expect(diff.baselined.map((d) => d.fingerprint)).toEqual([
-      "kanon/token-drift::DESIGN.md::--primary",
-    ]);
+    expect(diff.baselined.map((d) => d.fingerprint)).toEqual(["kanon/token-drift::DESIGN.md"]);
     expect(diff.resolved.map((e) => e.fingerprint)).toEqual([
       "kanon/shadow-ui::src/styles/global.css::.cf-panel",
     ]);

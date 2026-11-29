@@ -45,7 +45,10 @@ export function renderContextMarkdown(
   if (diagnostics.length > 0) {
     lines.push("", "## Active Engineering Guardrails & Agent Advisories", "");
     for (const d of diagnostics.slice(0, 25)) {
-      lines.push(`- **[${d.severity.toUpperCase()}] \`${d.ruleId}\`** (${d.file}): ${d.message}`);
+      const fixNote = d.fix?.command ? ` (fix: \`${d.fix.command}\`)` : "";
+      lines.push(
+        `- **[${d.severity.toUpperCase()}] \`${d.ruleId}\`** (\`${d.file}:${d.line}\`): ${d.message}${fixNote}`,
+      );
     }
   }
 

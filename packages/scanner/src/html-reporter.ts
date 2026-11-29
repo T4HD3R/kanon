@@ -34,18 +34,34 @@ export function renderHtmlReport(input: HtmlReportInput): string {
   const reusePct = totalPrims > 0 ? Math.round((usedPrims / totalPrims) * 100) : 100;
 
   const rowsHtml = active
-    .map(
-      (d) => `
+    .map((d) => {
+      const fixHtml = d.fix
+        ? `<div class="fix"><strong>Fix (${escapeHtml(d.fix.kind)}):</strong> ${
+            d.fix.command ? `<code>${escapeHtml(d.fix.command)}</code> — ` : ""
+          }${escapeHtml(d.fix.summary)}</div>`
+        : d.suggestion
+          ? `<div class="suggestion">${escapeHtml(d.suggestion)}</div>`
+          : "";
+
+      const locationsHtml =
+        d.locations && d.locations.length > 1
+          ? `<details class="locs"><summary>All ${d.locations.length} location(s)</summary><ul>${d.locations
+              .map((l) => `<li class="mono">${escapeHtml(`${l.file}:${l.line}`)}</li>`)
+              .join("")}</ul></details>`
+          : "";
+
+      return `
       <tr data-severity="${escapeHtml(d.severity)}">
         <td><span class="badge badge-${escapeHtml(d.severity)}">${escapeHtml(d.severity.toUpperCase())}</span></td>
         <td class="mono">${escapeHtml(d.ruleId)}</td>
-        <td class="mono file">${escapeHtml(d.file)}</td>
+        <td class="mono file">${escapeHtml(`${d.file}:${d.line}`)}</td>
         <td>
           <div>${escapeHtml(d.message)}</div>
-          ${d.suggestion ? `<div class="suggestion">${escapeHtml(d.suggestion)}</div>` : ""}
+          ${fixHtml}
+          ${locationsHtml}
         </td>
-      </tr>`,
-    )
+      </tr>`;
+    })
     .join("");
 
   const emptyStateHtml =
@@ -60,8 +76,8 @@ export function renderHtmlReport(input: HtmlReportInput): string {
             <tr>
               <th>Severity</th>
               <th>Rule</th>
-              <th>File</th>
-              <th>Finding &amp; Guidance</th>
+              <th>Location</th>
+              <th>Finding &amp; Actionable Fix</th>
             </tr>
           </thead>
           <tbody id="rows">${rowsHtml}</tbody>
@@ -139,7 +155,11 @@ export function renderHtmlReport(input: HtmlReportInput): string {
     tr:last-child td { border-bottom: 0; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
     .file { color: var(--muted); white-space: nowrap; }
-    .suggestion { color: var(--muted); font-size: 12px; margin-top: 0.25rem; }
+    .fix, .suggestion { color: var(--muted); font-size: 12px; margin-top: 0.3rem; }
+    .fix code { background: var(--surface-subtle); border: 1px solid var(--border); border-radius: 3px; padding: 0.05rem 0.3rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); }
+    .locs { margin-top: 0.35rem; font-size: 12px; color: var(--muted); }
+    .locs summary { cursor: pointer; user-select: none; }
+    .locs ul { margin: 0.35rem 0 0; padding-left: 1.25rem; max-height: 180px; overflow-y: auto; }
     .badge { display: inline-block; padding: 0.125rem 0.45rem; border-radius: 4px; font-size: 11px; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .badge-error { background: var(--err-bg); color: var(--err); }
     .badge-warn { background: var(--warn-bg); color: var(--warn); }

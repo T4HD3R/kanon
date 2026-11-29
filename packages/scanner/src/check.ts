@@ -1,4 +1,4 @@
-import type { Diagnostic, Inventory, KanonConfig } from "@kanon/core";
+import type { Diagnostic, Inventory, KanonConfig, SourceLocation } from "@kanon/core";
 
 const SHADOW_PRIMITIVE_PATTERNS: ReadonlyArray<{ primitive: string; pattern: RegExp }> = [
   { primitive: "card", pattern: /(?:^|-)(?:panel|card)(?:-|$)/ },
@@ -8,10 +8,6 @@ const SHADOW_PRIMITIVE_PATTERNS: ReadonlyArray<{ primitive: string; pattern: Reg
   { primitive: "tabs", pattern: /(?:^|-)tabs?(?:-|$)/ },
 ];
 
-/**
- * Built-in Tailwind v4 & headless UI (Base UI / Radix UI) runtime CSS custom properties
- * that are intentionally not declared inside user-authored CSS files.
- */
 const BUILTIN_EXTERNAL_TOKEN_PREFIXES = [
   "--tw-",
   "--radix-",
@@ -39,6 +35,13 @@ const BUILTIN_EXTERNAL_TOKENS = new Set([
   "--default-font-family",
   "--default-mono-font-family",
 ]);
+
+function toPascalComponentName(primitiveName: string): string {
+  return primitiveName
+    .split("-")
+    .map((part) => (part[0] ? `${part[0].toUpperCase()}${part.slice(1)}` : ""))
+    .join("");
+}
 
 export function matchShadowPrimitive(
   className: string,
@@ -79,10 +82,11 @@ export interface EvaluateOptions {
 /**
  * Evaluates deterministic Kanon production UI rules against a repository inventory.
  *
- * Default severity philosophy:
- * - error:    Provable objective facts (token-drift, undefined-token)
- * - warn:     High-signal governance smells with valid exceptions (shadow-ui, unused-primitive, repeated-arbitrary-value)
- * - advisory: Heuristic guidance for AI agents & reports; never fails CI (god-view, state-soup)
+ * Every diagnostic carries:
+ * - exact 1-based `file:line`
+ * - stable `fingerprint` for baseline freezing
+ * - full `locations` when spanning multiple sites
+ * - structured `fix` action for AI agents
  */
 export function evaluateRules(
   inventory: Inventory,
@@ -93,34 +97,56 @@ export function evaluateRules(
   const installed = new Set(inventory.primitives.map((p) => p.name));
   const definedTokens = options?.definedTokens ?? new Set(inventory.cssTokens.map((t) => t.name));
 
-  // 1. [error] Doc-to-code token drift
+  // 1. [error] Doc-to-code token drift — merged into ONE actionable diagnostic per design doc
   if (config.rules.tokenDrift !== "off" && inventory.docTokens.length > 0) {
     const cssTokenByName = new Map(inventory.cssTokens.map((t) => [t.name, t]));
+    const missingNames: string[] = [];
+    const driftedNames: string[] = [];
+    const driftLocations: SourceLocation[] = [];
+    const docFile = inventory.docTokens[0]?.file ?? config.designDoc;
+
     for (const docToken of inventory.docTokens) {
       const cssToken = cssTokenByName.get(docToken.name);
       if (!cssToken) {
-        diagnostics.push({
-          ruleId: "kanon/token-drift",
-          severity: config.rules.tokenDrift,
-          file: docToken.file,
-          fingerprint: `kanon/token-drift::${docToken.file}::${docToken.name}`,
-          message: `Token "${docToken.name}" is documented in ${docToken.file} but missing from ${inventory.cssEntry ?? config.cssEntry}.`,
-          suggestion: `Align ${docToken.file} with ${inventory.cssEntry ?? config.cssEntry} or derive docs via "kanon scan --write".`,
-        });
+        missingNames.push(docToken.name);
+        driftLocations.push({ file: docToken.file, line: docToken.line });
       } else if (
         docToken.lightValue &&
         cssToken.lightValue &&
         docToken.lightValue !== cssToken.lightValue
       ) {
-        diagnostics.push({
-          ruleId: "kanon/token-drift",
-          severity: config.rules.tokenDrift,
-          file: docToken.file,
-          fingerprint: `kanon/token-drift::${docToken.file}::${docToken.name}`,
-          message: `Token "${docToken.name}" drifted: ${docToken.file} has "${docToken.lightValue}", CSS defines "${cssToken.lightValue}".`,
-          suggestion: `Keep CSS/tokens.json as the single source of truth instead of hand-editing Markdown token tables.`,
-        });
+        driftedNames.push(docToken.name);
+        driftLocations.push({ file: docToken.file, line: docToken.line });
       }
+    }
+
+    const totalDrifted = missingNames.length + driftedNames.length;
+    if (totalDrifted > 0) {
+      const parts: string[] = [];
+      if (missingNames.length > 0) {
+        parts.push(`${missingNames.length} missing (${missingNames.slice(0, 4).join(", ")})`);
+      }
+      if (driftedNames.length > 0) {
+        const preview = driftedNames.slice(0, 5).join(", ");
+        const suffix = driftedNames.length > 5 ? `, +${driftedNames.length - 5} more` : "";
+        parts.push(`${driftedNames.length} value drift(s) (${preview}${suffix})`);
+      }
+
+      diagnostics.push({
+        ruleId: "kanon/token-drift",
+        severity: config.rules.tokenDrift,
+        file: docFile,
+        line: driftLocations[0]?.line ?? 1,
+        fingerprint: `kanon/token-drift::${docFile}`,
+        message: `${totalDrifted} token(s) in ${docFile} are out of sync with ${inventory.cssEntry ?? config.cssEntry}: ${parts.join("; ")}.`,
+        locations: driftLocations,
+        fix: {
+          kind: "command",
+          command: "kanon scan --write",
+          summary: `Run "kanon scan --write" to emit derived .kanon/.cache/context.md or sync ${docFile} against ${inventory.cssEntry ?? config.cssEntry}.`,
+        },
+        suggestion: `Run "kanon scan --write" instead of hand-editing token tables in ${docFile}.`,
+      });
     }
   }
 
@@ -133,12 +159,20 @@ export function evaluateRules(
       ) {
         continue;
       }
+      const locations: SourceLocation[] = ref.lines.map((line) => ({ file: ref.file, line }));
       diagnostics.push({
         ruleId: "kanon/undefined-token",
         severity: config.rules.undefinedToken,
         file: ref.file,
+        line: ref.line,
         fingerprint: `kanon/undefined-token::${ref.file}::${ref.token}`,
         message: `Referenced token "${ref.token}" (${ref.count}×) is not defined in ${inventory.cssEntry}.`,
+        locations,
+        fix: {
+          kind: "replace",
+          target: ref.token,
+          summary: `Define "${ref.token}" in ${inventory.cssEntry} or replace with a defined semantic token.`,
+        },
         suggestion: `Define "${ref.token}" in ${inventory.cssEntry} or replace with an existing semantic token.`,
       });
     }
@@ -152,8 +186,14 @@ export function evaluateRules(
           ruleId: "kanon/unused-primitive",
           severity: config.rules.unusedPrimitives,
           file: prim.file,
+          line: prim.line,
           fingerprint: `kanon/unused-primitive::${prim.file}::${prim.name}`,
           message: `Installed UI primitive "${prim.name}" has 0 imports across scanned application code.`,
+          fix: {
+            kind: "refactor",
+            target: prim.file,
+            summary: `Import <${toPascalComponentName(prim.name)}> from "${prim.file}" or delete the unused primitive.`,
+          },
           suggestion: `Either reuse "${prim.name}" instead of bespoke markup/CSS or remove the unused primitive.`,
         });
       }
@@ -168,13 +208,22 @@ export function evaluateRules(
       }
       const primRecord = inventory.primitives.find((p) => p.name === cls.matchedPrimitive);
       if (primRecord && primRecord.usageCount === 0) {
+        const componentName = toPascalComponentName(cls.matchedPrimitive);
         diagnostics.push({
           ruleId: "kanon/shadow-ui",
           severity: config.rules.shadowUi,
           file: cls.file,
+          line: cls.line,
           fingerprint: `kanon/shadow-ui::${cls.file}::.${cls.className}`,
-          message: `Custom CSS class ".${cls.className}" is used ${cls.usageCount} times while installed primitive "${cls.matchedPrimitive}" has 0 usages.`,
-          suggestion: `Consolidate ".${cls.className}" onto "${primRecord.file}" variants so styling stays governed by the design system.`,
+          message: `Custom CSS class ".${cls.className}" is used ${cls.usageCount} times across ${new Set(cls.locations.map((l) => l.file)).size} file(s) while installed primitive "${cls.matchedPrimitive}" has 0 usages.`,
+          locations: cls.locations,
+          fix: {
+            kind: "replace",
+            target: `.${cls.className}`,
+            replacement: `<${componentName}>`,
+            summary: `Replace ".${cls.className}" with <${componentName}> from "${primRecord.file}".`,
+          },
+          suggestion: `Replace ".${cls.className}" with <${componentName}> variants from "${primRecord.file}".`,
         });
       }
     }
@@ -182,36 +231,55 @@ export function evaluateRules(
     for (const file of inventory.files) {
       for (const [tag, count] of Object.entries(file.rawInteractiveTags)) {
         if (count > 0 && installed.has(tag)) {
+          const tagLines = file.rawInteractiveTagLines[tag] ?? [1];
+          const componentName = toPascalComponentName(tag);
           diagnostics.push({
             ruleId: "kanon/shadow-ui",
             severity: config.rules.shadowUi,
             file: file.file,
+            line: tagLines[0] ?? 1,
             fingerprint: `kanon/shadow-ui::${file.file}::<${tag}>`,
             message: `Raw <${tag}> used ${count} time(s) while UI primitive "${tag}" is installed in ${config.uiDir}.`,
-            suggestion: `Replace raw <${tag}> with the governed primitive from ${config.uiDir}/${tag}.`,
+            locations: tagLines.map((line) => ({ file: file.file, line })),
+            fix: {
+              kind: "replace",
+              target: `<${tag}>`,
+              replacement: `<${componentName}>`,
+              summary: `Replace raw <${tag}> with <${componentName}> from "${config.uiDir}/${tag}".`,
+            },
+            suggestion: `Replace raw <${tag}> with <${componentName}> from ${config.uiDir}/${tag}.`,
           });
         }
       }
     }
   }
 
-  // 5. [warn] Repeated arbitrary Tailwind values that should be promoted to @theme tokens
+  // 5. [warn] Repeated arbitrary Tailwind values — include ALL file:line locations for batch edits
   if (config.rules.repeatedArbitraryValues !== "off") {
     for (const arb of inventory.arbitraryValues) {
       if (arb.count >= config.rules.arbitraryValueMinCount) {
+        const first = arb.locations[0];
         diagnostics.push({
           ruleId: "kanon/repeated-arbitrary-value",
           severity: config.rules.repeatedArbitraryValues,
-          file: arb.files[0] ?? config.cssEntry,
+          file: first?.file ?? arb.files[0] ?? config.cssEntry,
+          line: first?.line ?? 1,
           fingerprint: `kanon/repeated-arbitrary-value::${arb.value}`,
           message: `Arbitrary utility "${arb.value}" is repeated ${arb.count} times across ${arb.files.length} file(s).`,
-          suggestion: `Promote "${arb.value}" to a semantic @theme token or reusable component variant.`,
+          locations: arb.locations,
+          fix: {
+            kind: "replace",
+            target: arb.value,
+            replacement: "@theme semantic token",
+            summary: `Add a semantic @theme token in ${inventory.cssEntry ?? config.cssEntry} and batch-replace all ${arb.count} occurrences of "${arb.value}".`,
+          },
+          suggestion: `Promote "${arb.value}" to a semantic @theme token and replace all ${arb.locations.length} listed locations.`,
         });
       }
     }
   }
 
-  // 6. [advisory] God View / oversized UI files (only markup/component files, never blocks CI by default)
+  // 6. [advisory] God View / oversized UI files (only markup/component files, never blocks CI)
   if (config.rules.godView !== "off") {
     const uiFileExt = /\.(?:tsx|jsx|astro|vue|svelte)$/;
     for (const file of inventory.files) {
@@ -220,8 +288,14 @@ export function evaluateRules(
           ruleId: "kanon/god-view",
           severity: config.rules.godView,
           file: file.file,
+          line: 1,
           fingerprint: `kanon/god-view::${file.file}`,
           message: `UI file is ${file.lines} lines (threshold: ${config.rules.godViewMaxLines}).`,
+          fix: {
+            kind: "refactor",
+            target: file.file,
+            summary: `Extract repeated sections of ${file.file} into composable domain components backed by ${config.uiDir}.`,
+          },
           suggestion: `Split repeated sections into composable domain components backed by ${config.uiDir}.`,
         });
       }
@@ -236,9 +310,15 @@ export function evaluateRules(
           ruleId: "kanon/state-soup",
           severity: config.rules.stateSoup,
           file: file.file,
+          line: file.firstUseStateLine ?? 1,
           fingerprint: `kanon/state-soup::${file.file}`,
           message: `Component declares ${file.useStateCount} independent useState hooks (threshold: ${config.rules.maxUseStatePerComponent}).`,
-          suggestion: `Model view transitions with a discriminated state union (idle | loading | empty | error | ready) and bind shared state primitives.`,
+          fix: {
+            kind: "refactor",
+            target: file.file,
+            summary: `Consolidate ${file.useStateCount} useState hooks in ${file.file} into a discriminated view state union (idle | loading | empty | error | ready).`,
+          },
+          suggestion: `Model view transitions with a discriminated state union (idle | loading | empty | error | ready).`,
         });
       }
     }

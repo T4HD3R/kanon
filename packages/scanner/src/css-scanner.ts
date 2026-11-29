@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import type { CssTokenRecord, TokenReferenceRecord } from "@kanon/core";
 import { type SelectorList, transform } from "lightningcss";
+import { buildLineIndex, offsetToLine, stripCommentsPreservingLines } from "./line-index.js";
 
 export interface CssScanResult {
   tokens: CssTokenRecord[];
@@ -8,64 +9,85 @@ export interface CssScanResult {
   definedTokens: Set<string>;
   /** Custom properties referenced via var(--x) without a fallback inside CSS. */
   tokenReferences: TokenReferenceRecord[];
-  customClasses: string[];
+  /** Custom class names mapped to their first 1-based declaration line in CSS. */
+  customClassLines: Map<string, number>;
 }
 
 function normalizeCssValue(raw: string): string {
   return raw.trim().replace(/\s+/g, " ");
 }
 
-function collectClassNamesFromSelectors(selectors: SelectorList, out: Set<string>): void {
+function collectClassNamesFromSelectors(
+  selectors: SelectorList,
+  line: number,
+  out: Map<string, number>,
+): void {
   for (const selector of selectors) {
     for (const component of selector) {
-      if (component.type === "class") {
-        out.add(component.name);
+      if (component.type === "class" && !out.has(component.name)) {
+        out.set(component.name, Math.max(1, line));
       }
     }
   }
 }
 
-function extractCustomPropsFromText(block: string): Map<string, string> {
-  const props = new Map<string, string>();
+function extractCustomPropsWithLines(
+  block: string,
+  baseOffset: number,
+  lineStarts: readonly number[],
+): Array<{ name: string; value: string; line: number }> {
+  const props: Array<{ name: string; value: string; line: number }> = [];
   const propRegex = /(--[a-zA-Z0-9_-]+)\s*:\s*([^;{}]+);/g;
   for (const match of block.matchAll(propRegex)) {
     const name = match[1];
     const value = match[2];
     if (name && value) {
-      props.set(name, normalizeCssValue(value));
+      const line = offsetToLine(lineStarts, baseOffset + (match.index ?? 0));
+      props.push({ name, value: normalizeCssValue(value), line });
     }
   }
   return props;
 }
 
-function stripCssComments(cssText: string): string {
-  return cssText.replace(/\/\*[\s\S]*?\*\//g, "");
-}
-
-function extractCssVarReferences(cssText: string, relPath: string): TokenReferenceRecord[] {
-  const cleaned = stripCssComments(cssText);
-  const counts = new Map<string, number>();
+function extractCssVarReferences(
+  cleanedCss: string,
+  relPath: string,
+  lineStarts: readonly number[],
+): TokenReferenceRecord[] {
+  const byToken = new Map<string, number[]>();
   // Only flag var(--token) without a fallback value (comma) to avoid false positives on intentional fallbacks
-  for (const match of cleaned.matchAll(/\bvar\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
+  for (const match of cleanedCss.matchAll(/\bvar\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
     const token = match[1];
     if (token) {
-      counts.set(token, (counts.get(token) ?? 0) + 1);
+      const line = offsetToLine(lineStarts, match.index ?? 0);
+      const list = byToken.get(token) ?? [];
+      list.push(line);
+      byToken.set(token, list);
     }
   }
-  return [...counts.entries()]
-    .map(([token, count]) => ({ token, file: relPath, count }))
-    .toSorted((a, b) => a.token.localeCompare(b.token));
+  return [...byToken.entries()]
+    .map(([token, lines]) => ({
+      token,
+      file: relPath,
+      line: lines[0] ?? 1,
+      lines,
+      count: lines.length,
+    }))
+    .toSorted((a, b) => a.line - b.line || a.token.localeCompare(b.token));
 }
 
-function extractAtThemeProps(cssText: string): Set<string> {
-  const names = new Set<string>();
+function extractAtThemeProps(
+  cleanedCss: string,
+  lineStarts: readonly number[],
+): Map<string, number> {
+  const names = new Map<string, number>();
   const themeStartRegex = /@theme(?:\s+inline)?\s*\{/g;
-  for (const match of cssText.matchAll(themeStartRegex)) {
+  for (const match of cleanedCss.matchAll(themeStartRegex)) {
     const startIdx = (match.index ?? 0) + match[0].length;
     let depth = 1;
     let cursor = startIdx;
-    while (cursor < cssText.length && depth > 0) {
-      const ch = cssText[cursor];
+    while (cursor < cleanedCss.length && depth > 0) {
+      const ch = cleanedCss[cursor];
       if (ch === "{") {
         depth += 1;
       } else if (ch === "}") {
@@ -73,13 +95,16 @@ function extractAtThemeProps(cssText: string): Set<string> {
       }
       cursor += 1;
     }
-    const body = cssText.slice(startIdx, Math.max(startIdx, cursor - 1));
-    for (const propName of extractCustomPropsFromText(body).keys()) {
-      names.add(propName);
+    const body = cleanedCss.slice(startIdx, Math.max(startIdx, cursor - 1));
+    for (const prop of extractCustomPropsWithLines(body, startIdx, lineStarts)) {
+      if (!names.has(prop.name)) {
+        names.set(prop.name, prop.line);
+      }
     }
     for (const varRef of body.matchAll(/var\((--[a-zA-Z0-9_-]+)\)/g)) {
-      if (varRef[1]) {
-        names.add(varRef[1]);
+      const refName = varRef[1];
+      if (refName && !names.has(refName)) {
+        names.set(refName, offsetToLine(lineStarts, startIdx + (varRef.index ?? 0)));
       }
     }
   }
@@ -98,24 +123,29 @@ function selectorMatchesDark(selectors: SelectorList): boolean {
 
 /**
  * Scans a Tailwind v4 / standard CSS entry using LightningCSS (Rust NAPI) for
- * custom class definitions, CSS custom property tokens, and var(--*) references.
+ * custom class definitions, CSS custom property tokens, and var(--*) references with line numbers.
  */
 export function scanCssFile(absPath: string, relPath: string): CssScanResult {
   const cssText = readFileSync(absPath, "utf8");
-  const cleanedCss = stripCssComments(cssText);
-  const themeMapped = extractAtThemeProps(cleanedCss);
+  const cleanedCss = stripCommentsPreservingLines(cssText, false);
+  const lineStarts = buildLineIndex(cleanedCss);
+  const themeMapped = extractAtThemeProps(cleanedCss, lineStarts);
 
   const tokenMap = new Map<string, CssTokenRecord>();
   const definedTokens = new Set<string>();
-  const customClasses = new Set<string>();
+  const customClassLines = new Map<string, number>();
 
-  const ensureToken = (name: string): CssTokenRecord => {
+  const ensureToken = (name: string, line = 1): CssTokenRecord => {
     const existing = tokenMap.get(name);
     if (existing) {
+      if (existing.line === 1 && line > 1) {
+        existing.line = line;
+      }
       return existing;
     }
     const created: CssTokenRecord = {
       name,
+      line: Math.max(1, line),
       themeMapped: themeMapped.has(name),
     };
     tokenMap.set(name, created);
@@ -130,7 +160,9 @@ export function scanCssFile(absPath: string, relPath: string): CssScanResult {
       Rule: {
         style(rule) {
           const selectors = rule.value.selectors;
-          collectClassNamesFromSelectors(selectors, customClasses);
+          // LightningCSS rule.value.loc.line is 0-based; normalize to 1-based line numbers
+          const ruleLine = rule.value.loc.line + 1;
+          collectClassNamesFromSelectors(selectors, ruleLine, customClassLines);
 
           const isRoot = selectorMatchesRoot(selectors);
           const isDark = selectorMatchesDark(selectors);
@@ -145,7 +177,7 @@ export function scanCssFile(absPath: string, relPath: string): CssScanResult {
               continue;
             }
             definedTokens.add(propName);
-            const token = ensureToken(propName);
+            const token = ensureToken(propName, ruleLine);
             const rawVal = decl.value.value
               .map((part) => {
                 if (part.type === "token") {
@@ -195,23 +227,24 @@ export function scanCssFile(absPath: string, relPath: string): CssScanResult {
     },
   });
 
-  // Backfill exact raw light values from :root blocks so oklch() / --alpha() strings stay human-readable
+  // Backfill exact raw light values and exact lines from :root blocks
   const rootBlockRegex = /:root\s*\{([^}]+)\}/g;
   for (const match of cleanedCss.matchAll(rootBlockRegex)) {
     const body = match[1];
     if (!body) {
       continue;
     }
-    for (const [name, value] of extractCustomPropsFromText(body)) {
-      definedTokens.add(name);
-      const token = ensureToken(name);
-      token.lightValue = value;
+    const bodyStart = (match.index ?? 0) + match[0].indexOf("{") + 1;
+    for (const prop of extractCustomPropsWithLines(body, bodyStart, lineStarts)) {
+      definedTokens.add(prop.name);
+      const token = ensureToken(prop.name, prop.line);
+      token.line = prop.line;
+      token.lightValue = prop.value;
     }
   }
 
-  // Also capture custom property declarations inside @theme / @property / nested rules
-  for (const [name] of extractCustomPropsFromText(cleanedCss)) {
-    definedTokens.add(name);
+  for (const prop of extractCustomPropsWithLines(cleanedCss, 0, lineStarts)) {
+    definedTokens.add(prop.name);
   }
   for (const propMatch of cleanedCss.matchAll(/@property\s+(--[a-zA-Z0-9_-]+)/g)) {
     if (propMatch[1]) {
@@ -219,16 +252,16 @@ export function scanCssFile(absPath: string, relPath: string): CssScanResult {
     }
   }
 
-  for (const name of themeMapped) {
-    ensureToken(name);
+  for (const [name, line] of themeMapped) {
+    ensureToken(name, line);
   }
 
-  customClasses.delete("dark");
+  customClassLines.delete("dark");
 
   return {
     tokens: [...tokenMap.values()].toSorted((a, b) => a.name.localeCompare(b.name)),
     definedTokens,
-    tokenReferences: extractCssVarReferences(cssText, relPath),
-    customClasses: [...customClasses].toSorted(),
+    tokenReferences: extractCssVarReferences(cleanedCss, relPath, lineStarts),
+    customClassLines,
   };
 }

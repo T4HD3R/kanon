@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 export const KANON_DIR = ".kanon" as const;
+export const CHECK_REPORT_SCHEMA_VERSION = 1 as const;
 
 export const KANON_PATHS = {
   dir: KANON_DIR,
@@ -36,6 +37,22 @@ export const RequiredViewStateSchema = z.enum([
   "ready",
 ]);
 export type RequiredViewState = z.infer<typeof RequiredViewStateSchema>;
+
+export const SourceLocationSchema = z.object({
+  file: z.string().min(1),
+  line: z.number().int().positive(),
+  column: z.number().int().positive().optional(),
+});
+export type SourceLocation = z.infer<typeof SourceLocationSchema>;
+
+export const DiagnosticFixSchema = z.object({
+  kind: z.enum(["command", "replace", "refactor"]),
+  summary: z.string().min(1),
+  command: z.string().min(1).optional(),
+  target: z.string().min(1).optional(),
+  replacement: z.string().min(1).optional(),
+});
+export type DiagnosticFix = z.infer<typeof DiagnosticFixSchema>;
 
 export const KanonConfigSchema = z.object({
   $schema: z.string().optional(),
@@ -137,6 +154,7 @@ export type AssetManifest = z.infer<typeof AssetManifestSchema>;
 export const PrimitiveRecordSchema = z.object({
   name: z.string().min(1),
   file: z.string().min(1),
+  line: z.number().int().positive(),
   exports: z.array(z.string()),
   variants: z.array(z.string()),
   usageCount: z.number().int().nonnegative(),
@@ -145,6 +163,7 @@ export type PrimitiveRecord = z.infer<typeof PrimitiveRecordSchema>;
 
 export const CssTokenRecordSchema = z.object({
   name: z.string().min(1),
+  line: z.number().int().positive(),
   lightValue: z.string().optional(),
   darkValue: z.string().optional(),
   themeMapped: z.boolean(),
@@ -154,6 +173,7 @@ export type CssTokenRecord = z.infer<typeof CssTokenRecordSchema>;
 export const DocTokenRecordSchema = z.object({
   name: z.string().min(1),
   file: z.string().min(1),
+  line: z.number().int().positive(),
   lightValue: z.string().optional(),
 });
 export type DocTokenRecord = z.infer<typeof DocTokenRecordSchema>;
@@ -161,6 +181,8 @@ export type DocTokenRecord = z.infer<typeof DocTokenRecordSchema>;
 export const TokenReferenceRecordSchema = z.object({
   token: z.string().min(1),
   file: z.string().min(1),
+  line: z.number().int().positive(),
+  lines: z.array(z.number().int().positive()),
   count: z.number().int().positive(),
 });
 export type TokenReferenceRecord = z.infer<typeof TokenReferenceRecordSchema>;
@@ -168,7 +190,9 @@ export type TokenReferenceRecord = z.infer<typeof TokenReferenceRecordSchema>;
 export const CustomCssClassRecordSchema = z.object({
   className: z.string().min(1),
   file: z.string().min(1),
+  line: z.number().int().positive(),
   usageCount: z.number().int().nonnegative(),
+  locations: z.array(SourceLocationSchema),
   matchedPrimitive: z.string().optional(),
 });
 export type CustomCssClassRecord = z.infer<typeof CustomCssClassRecordSchema>;
@@ -177,6 +201,7 @@ export const ArbitraryValueRecordSchema = z.object({
   value: z.string().min(1),
   count: z.number().int().positive(),
   files: z.array(z.string()),
+  locations: z.array(SourceLocationSchema),
 });
 export type ArbitraryValueRecord = z.infer<typeof ArbitraryValueRecordSchema>;
 
@@ -185,7 +210,9 @@ export const ScannedFileRecordSchema = z.object({
   lines: z.number().int().nonnegative(),
   uiImports: z.array(z.string()),
   rawInteractiveTags: z.record(z.string(), z.number().int().nonnegative()),
+  rawInteractiveTagLines: z.record(z.string(), z.array(z.number().int().positive())),
   useStateCount: z.number().int().nonnegative(),
+  firstUseStateLine: z.number().int().positive().optional(),
   inlineStyleCount: z.number().int().nonnegative(),
 });
 export type ScannedFileRecord = z.infer<typeof ScannedFileRecordSchema>;
@@ -211,10 +238,14 @@ export const DiagnosticSchema = z.object({
   ruleId: z.string().min(1),
   severity: DiagnosticSeveritySchema,
   file: z.string().min(1),
+  line: z.number().int().positive(),
   /** Stable identifier used for baseline freezing across line-number shifts. */
   fingerprint: z.string().min(1),
-  line: z.number().int().positive().optional(),
   message: z.string().min(1),
+  /** Full list of affected locations (e.g. all occurrences for repeated arbitrary values or merged drift). */
+  locations: z.array(SourceLocationSchema).optional(),
+  /** Machine-actionable remediation guidance for AI coding agents. */
+  fix: DiagnosticFixSchema.optional(),
   suggestion: z.string().optional(),
 });
 export type Diagnostic = z.infer<typeof DiagnosticSchema>;
@@ -234,3 +265,26 @@ export const BaselineSchema = z.object({
   entries: z.array(BaselineEntrySchema).default([]),
 });
 export type Baseline = z.infer<typeof BaselineSchema>;
+
+export const CheckReportSchema = z.object({
+  schemaVersion: z.literal(CHECK_REPORT_SCHEMA_VERSION),
+  tool: z.object({
+    name: z.literal("kanon"),
+    version: z.string().min(1),
+  }),
+  root: z.string().min(1),
+  durationMs: z.number().nonnegative(),
+  summary: z.object({
+    files: z.number().int().nonnegative(),
+    primitivesUsed: z.number().int().nonnegative(),
+    primitivesTotal: z.number().int().nonnegative(),
+    cssTokens: z.number().int().nonnegative(),
+    errors: z.number().int().nonnegative(),
+    warnings: z.number().int().nonnegative(),
+    advisories: z.number().int().nonnegative(),
+    baselined: z.number().int().nonnegative().optional(),
+    resolved: z.number().int().nonnegative().optional(),
+  }),
+  diagnostics: z.array(DiagnosticSchema),
+});
+export type CheckReport = z.infer<typeof CheckReportSchema>;

@@ -3,14 +3,16 @@ import type { DocTokenRecord } from "@kanon/core";
 
 /**
  * Extracts CSS custom property tokens documented in Markdown design specs (e.g. DESIGN.md)
- * so Kanon can detect silent doc-to-code drift.
+ * along with exact 1-based line numbers so Kanon can detect silent doc-to-code drift.
  */
 export function scanDesignDoc(absPath: string, relPath: string): DocTokenRecord[] {
   const text = readFileSync(absPath, "utf8");
   const seen = new Map<string, DocTokenRecord>();
+  const lines = text.split(/\r?\n/);
 
-  // Parse Markdown table rows: | `--token` | `oklch(...)` | ...
-  for (const line of text.split(/\r?\n/)) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const line = lines[lineIdx] ?? "";
+    const lineNumber = lineIdx + 1;
     if (!line.trim().startsWith("|")) {
       continue;
     }
@@ -50,11 +52,12 @@ export function scanDesignDoc(absPath: string, relPath: string): DocTokenRecord[
         seen.set(name, {
           name,
           file: relPath,
+          line: lineNumber,
           ...(isCssLike ? { lightValue: val.replace(/\s+/g, " ") } : {}),
         });
       }
     }
   }
 
-  return [...seen.values()].toSorted((a, b) => a.name.localeCompare(b.name));
+  return [...seen.values()].toSorted((a, b) => a.line - b.line || a.name.localeCompare(b.name));
 }

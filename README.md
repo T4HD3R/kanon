@@ -35,6 +35,12 @@ kanon check --cwd apps/web
 # Freeze existing legacy findings so CI only blocks new drift
 kanon check --cwd apps/web --update-baseline
 
+# Machine-readable versioned JSON (schemaVersion: 1) with file:line, all locations, and structured fixes
+kanon check --cwd apps/web --json
+
+# Standard SARIF 2.1.0 for GitHub Code Scanning, IDEs, and CI pipelines
+kanon check --cwd apps/web --sarif
+
 # Generate a self-contained HTML report for team review or CI artifacts
 kanon check --cwd apps/web --html .kanon/.cache/report.html
 

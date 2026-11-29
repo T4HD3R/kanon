@@ -7,6 +7,7 @@ import type {
   Diagnostic,
   Inventory,
   KanonConfig,
+  SourceLocation,
   TokenReferenceRecord,
 } from "@kanon/core";
 import { glob } from "tinyglobby";
@@ -20,6 +21,7 @@ export { applyBaseline, type BaselineDiff, createBaseline } from "./baseline.js"
 export { evaluateRules } from "./check.js";
 export { renderContextMarkdown } from "./context-renderer.js";
 export { type HtmlReportInput, renderHtmlReport } from "./html-reporter.js";
+export { renderSarifReport, type SarifLog } from "./sarif-reporter.js";
 
 export interface ScanResult {
   inventory: Inventory;
@@ -45,7 +47,7 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
         tokens: [],
         definedTokens: new Set<string>(),
         tokenReferences: [],
-        customClasses: [],
+        customClassLines: new Map<string, number>(),
       };
 
   const definedTokens = new Set<string>(cssResult.definedTokens);
@@ -83,9 +85,8 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
   });
 
   const files = [];
-  const arbitraryCounts = new Map<string, { count: number; files: Set<string> }>();
-  const customClassSet = new Set(cssResult.customClasses);
-  const customClassCounts = new Map<string, number>();
+  const arbitraryMap = new Map<string, { files: Set<string>; locations: SourceLocation[] }>();
+  const customClassLocations = new Map<string, SourceLocation[]>();
 
   for (const absPath of sourcePaths.toSorted()) {
     const contribution = scanSourceFile(rootDir, absPath, uiDirNorm, knownPrimitiveNames);
@@ -104,42 +105,49 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
     }
 
     for (const arb of contribution.arbitraryValues) {
-      const entry = arbitraryCounts.get(arb) ?? { count: 0, files: new Set<string>() };
-      entry.count += 1;
+      const entry = arbitraryMap.get(arb.value) ?? {
+        files: new Set<string>(),
+        locations: [],
+      };
       entry.files.add(contribution.record.file);
-      arbitraryCounts.set(arb, entry);
+      entry.locations.push({ file: contribution.record.file, line: arb.line });
+      arbitraryMap.set(arb.value, entry);
     }
 
-    const fileClassOccurrences = new Map<string, number>();
     for (const tok of contribution.classTokens) {
-      if (customClassSet.has(tok)) {
-        fileClassOccurrences.set(tok, (fileClassOccurrences.get(tok) ?? 0) + 1);
+      if (cssResult.customClassLines.has(tok.value)) {
+        const list = customClassLocations.get(tok.value) ?? [];
+        list.push({ file: contribution.record.file, line: tok.line });
+        customClassLocations.set(tok.value, list);
       }
-    }
-    for (const [cls, count] of fileClassOccurrences) {
-      const normalizedCount = absPath.endsWith(".astro") ? count : Math.ceil(count / 2);
-      customClassCounts.set(cls, (customClassCounts.get(cls) ?? 0) + normalizedCount);
     }
   }
 
-  const customCssClasses: CustomCssClassRecord[] = cssResult.customClasses
-    .map((className) => {
+  const customCssClasses: CustomCssClassRecord[] = [...cssResult.customClassLines.entries()]
+    .map(([className, line]) => {
       const matchedPrimitive = matchShadowPrimitive(className, knownPrimitiveNames);
-      return {
+      const locations = customClassLocations.get(className) ?? [];
+      const record: CustomCssClassRecord = {
         className,
         file: config.cssEntry,
-        usageCount: customClassCounts.get(className) ?? 0,
-        ...(matchedPrimitive ? { matchedPrimitive } : {}),
+        line,
+        usageCount: locations.length,
+        locations,
       };
+      if (matchedPrimitive) {
+        record.matchedPrimitive = matchedPrimitive;
+      }
+      return record;
     })
     .filter((item) => item.usageCount > 0)
     .toSorted((a, b) => b.usageCount - a.usageCount || a.className.localeCompare(b.className));
 
-  const arbitraryValues: ArbitraryValueRecord[] = [...arbitraryCounts.entries()]
+  const arbitraryValues: ArbitraryValueRecord[] = [...arbitraryMap.entries()]
     .map(([value, meta]) => ({
       value,
-      count: meta.count,
+      count: meta.locations.length,
       files: [...meta.files].toSorted(),
+      locations: meta.locations,
     }))
     .toSorted((a, b) => b.count - a.count || a.value.localeCompare(b.value));
 
