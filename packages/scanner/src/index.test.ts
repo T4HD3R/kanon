@@ -6,9 +6,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   applyBaseline,
   createBaseline,
+  discoverProjectConfig,
+  KANON_TOKENS_END,
+  KANON_TOKENS_START,
   renderHtmlReport,
   renderSarifReport,
   scanRepository,
+  syncDesignDoc,
 } from "./index.js";
 
 const tempDirs: string[] = [];
@@ -119,15 +123,16 @@ describe("@kanon/scanner", () => {
     const config = KanonConfigSchema.parse({});
     const result = await scanRepository(repo, config);
 
-    // Token drift is merged into ONE diagnostic with all drifted locations + runnable fix command
+    // Token drift is merged into ONE diagnostic with all drifted locations, items, and runnable sync command
     const tokenDrifts = result.diagnostics.filter((d) => d.ruleId === "kanon/token-drift");
     expect(tokenDrifts).toHaveLength(1);
     expect(tokenDrifts[0]?.line).toBe(3);
+    expect(tokenDrifts[0]?.items).toEqual(["--accent-text", "--primary"]);
     expect(tokenDrifts[0]?.locations).toEqual([
       { file: "DESIGN.md", line: 3 },
       { file: "DESIGN.md", line: 4 },
     ]);
-    expect(tokenDrifts[0]?.fix?.command).toBe("kanon scan --write");
+    expect(tokenDrifts[0]?.fix?.command).toBe("kanon sync");
 
     // Repeated arbitrary value lists EVERY file:line location (all 5 lines)
     const arbDiag = result.diagnostics.find((d) => d.ruleId === "kanon/repeated-arbitrary-value");
@@ -196,47 +201,278 @@ describe("@kanon/scanner", () => {
       diagnostics: result.diagnostics,
     });
     expect(html).toContain("DESIGN.md:3");
-    expect(html).toContain("kanon scan --write");
+    expect(html).toContain("kanon sync");
   });
 
-  it("freezes legacy debt with baseline and reports only new regressions and resolved debt", () => {
-    const legacy = [
-      {
-        ruleId: "kanon/token-drift",
-        severity: "error" as const,
-        file: "DESIGN.md",
-        line: 3,
-        fingerprint: "kanon/token-drift::DESIGN.md",
-        message: "Drifted",
-      },
-      {
-        ruleId: "kanon/shadow-ui",
-        severity: "warn" as const,
-        file: "src/styles/global.css",
-        line: 5,
-        fingerprint: "kanon/shadow-ui::src/styles/global.css::.cf-panel",
-        message: "Shadow",
-      },
-    ];
+  it("auto-discovers Next.js App Router without src/ via components.json and resolves barrel UI imports", async () => {
+    const repo = createFixtureRepo({
+      "components.json": JSON.stringify({
+        tailwind: { css: "app/globals.css" },
+        aliases: { components: "@/components", ui: "@/components/ui" },
+      }),
+      "tsconfig.json": `{
+        // JSONC comments and trailing commas supported
+        "compilerOptions": {
+          "baseUrl": ".",
+          "paths": { "@/*": ["./*"], },
+        },
+      }`,
+      "app/globals.css": ['@import "tailwindcss";', '@import "./tokens.css";'].join("\n"),
+      "app/tokens.css": [
+        ":root {",
+        "  --surface: oklch(0.98 0.003 80);",
+        "  --accent: oklch(0.61 0.18 40);",
+        "}",
+      ].join("\n"),
+      "components/ui/index.ts": [
+        'export { Button } from "./button";',
+        'export { Card } from "./card";',
+      ].join("\n"),
+      "components/ui/button.tsx": "export function Button() { return null; }",
+      "components/ui/card.tsx": "export function Card() { return null; }",
+      "app/page.tsx": [
+        'import { Button, Card } from "@/components/ui";',
+        "export default function Page() {",
+        "  return <Card className='bg-(--surface)' style={{ color: 'var(--accent)' }}><Button /></Card>;",
+        "}",
+      ].join("\n"),
+    });
 
-    const baseline = createBaseline(legacy);
+    const discovered = discoverProjectConfig(repo);
+    expect(discovered.config.cssEntry).toBe("app/globals.css");
+    expect(discovered.config.uiDir).toBe("components/ui");
+    expect(discovered.config.include).toEqual([
+      "app/**/*.{ts,tsx,js,jsx,astro}",
+      "components/**/*.{ts,tsx,js,jsx,astro}",
+    ]);
+
+    const result = await scanRepository(repo, discovered.config);
+    expect(result.inventory.cssFiles).toEqual(["app/tokens.css", "app/globals.css"]);
+    // Barrel index.ts must NOT be counted as a fake "index" primitive
+    expect(result.inventory.primitives.map((p) => p.name)).toEqual(["button", "card"]);
+    expect(result.inventory.primitives.every((p) => p.usageCount === 1)).toBe(true);
+    expect(result.diagnostics).toEqual([]);
+  });
+
+  it("resolves monorepo sibling UI packages via tsconfig paths and components.json", async () => {
+    const workspace = createFixtureRepo({
+      "packages/ui/src/components/button.tsx": [
+        "import { tv } from 'tailwind-variants';",
+        "export const buttonStyles = tv({ base: 'inline-flex', variants: { intent: { primary: '', ghost: '' } } });",
+        "export function Button() { return null; }",
+      ].join("\n"),
+      "packages/ui/src/components/index.ts": 'export { Button } from "./button";',
+      "apps/web/tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          paths: {
+            "@acme/ui": ["../../packages/ui/src/components/index.ts"],
+            "@acme/ui/*": ["../../packages/ui/src/components/*"],
+          },
+        },
+      }),
+      "apps/web/components.json": JSON.stringify({
+        tailwind: { css: "src/index.css" },
+        aliases: { ui: "@acme/ui" },
+      }),
+      "apps/web/src/index.css": ":root { --brand: #111111; }",
+      "apps/web/src/App.tsx": [
+        'import { Button } from "@acme/ui";',
+        "export function App() { return <div className='bg-(--brand)'><Button /></div>; }",
+      ].join("\n"),
+    });
+
+    const webDir = path.join(workspace, "apps/web");
+    const discovered = discoverProjectConfig(webDir);
+    const result = await scanRepository(webDir, discovered.config);
+
+    expect(result.inventory.primitives).toHaveLength(1);
+    expect(result.inventory.primitives[0]?.name).toBe("button");
+    expect(result.inventory.primitives[0]?.variants).toEqual(["intent:ghost", "intent:primary"]);
+    expect(result.inventory.primitives[0]?.usageCount).toBe(1);
+    expect(result.diagnostics).toEqual([]);
+  });
+
+  it("extracts classes inside cn()/clsx(), handles circular CSS @imports, and enforces reasoned inline ignores", async () => {
+    const repo = createFixtureRepo({
+      "src/styles/global.css": [
+        '@import "./tokens.css";',
+        ".cf-panel { border: 1px solid var(--border); }",
+        "/* kanon-ignore-next-line kanon/shadow-ui -- intentional sticky shell */",
+        ".cf-card-shell { padding: 8px; }",
+        ".broken { color: var(--runtime-only); /* kanon-ignore kanon/undefined-token -- host injected */ }",
+      ].join("\n"),
+      "src/styles/tokens.css": ['@import "./global.css";', ":root { --border: #e4e4e7; }"].join(
+        "\n",
+      ),
+      "src/components/ui/card.tsx": "export function Card() { return null; }",
+      "src/components/ui/button.tsx": "export function Button() { return null; }",
+      "src/views/Panel.tsx": [
+        "import { cn } from '@/lib/utils';",
+        "export function Panel({ active }: { active: boolean }) {",
+        "  const cls = cn('cf-panel', { 'cf-card-shell': active });",
+        "  return (",
+        "    <div className={cn('cf-panel', active && 'cf-panel')}>",
+        "      <div className={cls} />",
+        "      <div className='cf-card-shell' />",
+        "      <div className='cf-card-shell' />",
+        "      {/* kanon-ignore-next-line kanon/shadow-ui -- accessible invisible hit target */}",
+        "      <button type='button'>Allowed</button>",
+        "      {/* kanon-ignore-next-line kanon/shadow-ui */}",
+        "      <button type='button'>Missing reason still flagged</button>",
+        "    </div>",
+        "  );",
+        "}",
+      ].join("\n"),
+    });
+
+    const config = KanonConfigSchema.parse({});
+    const result = await scanRepository(repo, config);
+
+    // Undefined token was suppressed with reason; circular @import did not hang
+    expect(result.diagnostics.filter((d) => d.ruleId === "kanon/undefined-token")).toEqual([]);
+
+    // `.cf-panel` used 3x via cn() is detected; `.cf-card-shell` was suppressed with reason
+    const shadowFps = result.diagnostics
+      .filter((d) => d.ruleId === "kanon/shadow-ui")
+      .map((d) => d.fingerprint);
+    expect(shadowFps).toContain("kanon/shadow-ui::src/styles/global.css::.cf-panel");
+    expect(shadowFps).not.toContain("kanon/shadow-ui::src/styles/global.css::.cf-card-shell");
+
+    // Only the second raw <button> (missing `-- reason`) is reported on line 12
+    const rawButtonDiag = result.diagnostics.find(
+      (d) => d.fingerprint === "kanon/shadow-ui::src/views/Panel.tsx::<button>",
+    );
+    expect(rawButtonDiag?.locations).toEqual([{ file: "src/views/Panel.tsx", line: 12 }]);
+  });
+
+  it("syncs managed and inline DESIGN.md tables so subsequent kanon check passes cleanly", async () => {
+    const repo = createFixtureRepo({
+      "DESIGN.md": [
+        "# Tokens",
+        "",
+        KANON_TOKENS_START,
+        "| Token | Light Value |",
+        "| --- | --- |",
+        "| `--primary` | `oklch(0.5 0.1 20)` |",
+        "| `--removed` | `#ff0000` |",
+        KANON_TOKENS_END,
+      ].join("\n"),
+      "src/styles/global.css":
+        ":root { --primary: oklch(0.615 0.195 40); }\n.dark { --primary: oklch(0.75 0.15 40); }",
+      "src/App.tsx": "export function App() { return <main className='bg-(--primary)' />; }",
+    });
+
+    const config = KanonConfigSchema.parse({});
+    const before = await scanRepository(repo, config);
+    expect(before.diagnostics.filter((d) => d.ruleId === "kanon/token-drift")).toHaveLength(1);
+    expect(before.diagnostics[0]?.fix?.kind).toBe("command");
+    expect(before.diagnostics[0]?.fix?.command).toBe("kanon sync");
+
+    const syncRes = syncDesignDoc(path.join(repo, "DESIGN.md"), before.inventory.cssTokens);
+    expect(syncRes.mode).toBe("managed-block");
+    expect(syncRes.updated).toBe(true);
+
+    const after = await scanRepository(repo, config);
+    expect(after.diagnostics).toEqual([]);
+  });
+
+  it("syncs drifted inline rows without markers and reports missing tokens without deleting prose", async () => {
+    const repo = createFixtureRepo({
+      "DESIGN.md": [
+        "# Brand Guidelines",
+        "",
+        "| Token | Light Value | Notes |",
+        "| --- | --- | --- |",
+        "| `--primary` | `oklch(0.5 0.1 20)` | Primary CTA |",
+        "| `--legacy-only` | `#ff0000` | Pending removal |",
+      ].join("\n"),
+      "src/styles/global.css": ":root { --primary: oklch(0.615 0.195 40); }",
+      "src/App.tsx": "export function App() { return <main className='bg-(--primary)' />; }",
+    });
+
+    const config = KanonConfigSchema.parse({});
+    const before = await scanRepository(repo, config);
+    expect(before.diagnostics[0]?.fix?.kind).toBe("refactor");
+
+    const syncRes = syncDesignDoc(path.join(repo, "DESIGN.md"), before.inventory.cssTokens);
+    expect(syncRes.mode).toBe("inline-rows");
+    expect(syncRes.updated).toBe(true);
+    expect(syncRes.updatedCount).toBe(1);
+    expect(syncRes.remainingMissing).toEqual(["--legacy-only"]);
+
+    const after = await scanRepository(repo, config);
+    // Value drift is gone; only the missing token remains flagged
+    expect(after.diagnostics).toHaveLength(1);
+    expect(after.diagnostics[0]?.items).toEqual(["--legacy-only"]);
+  });
+
+  it("enforces watermark baselines so newly drifted tokens and growing occurrence counts fail CI", () => {
+    const tokenDrift = {
+      ruleId: "kanon/token-drift",
+      severity: "error" as const,
+      file: "DESIGN.md",
+      line: 3,
+      fingerprint: "kanon/token-drift::DESIGN.md",
+      message: "1 token drifted",
+      items: ["--primary"],
+    };
+    const repeatedArb = {
+      ruleId: "kanon/repeated-arbitrary-value",
+      severity: "warn" as const,
+      file: "src/App.tsx",
+      line: 5,
+      fingerprint: "kanon/repeated-arbitrary-value::text-[11px]",
+      message: "Repeated 5 times",
+      locations: [
+        { file: "src/App.tsx", line: 5 },
+        { file: "src/App.tsx", line: 6 },
+        { file: "src/App.tsx", line: 7 },
+        { file: "src/App.tsx", line: 8 },
+        { file: "src/App.tsx", line: 9 },
+      ],
+    };
+    const shadowPanel = {
+      ruleId: "kanon/shadow-ui",
+      severity: "warn" as const,
+      file: "src/styles/global.css",
+      line: 5,
+      fingerprint: "kanon/shadow-ui::src/styles/global.css::.cf-panel",
+      message: "Shadow",
+      locations: [
+        { file: "src/App.tsx", line: 2 },
+        { file: "src/App.tsx", line: 3 },
+        { file: "src/App.tsx", line: 4 },
+      ],
+    };
+
+    const baseline = createBaseline([tokenDrift, repeatedArb, shadowPanel]);
+    expect(baseline.entries.find((e) => e.ruleId === "kanon/token-drift")?.items).toEqual([
+      "--primary",
+    ]);
+    expect(baseline.entries.find((e) => e.ruleId === "kanon/repeated-arbitrary-value")?.count).toBe(
+      5,
+    );
+
     const nextRun = [
-      legacy[0]!,
       {
-        ruleId: "kanon/undefined-token",
-        severity: "error" as const,
-        file: "src/App.tsx",
-        line: 12,
-        fingerprint: "kanon/undefined-token::src/App.tsx::--nope",
-        message: "Undefined",
+        ...tokenDrift,
+        items: ["--primary", "--new-drift"],
+        message: "2 tokens drifted",
+      },
+      {
+        ...repeatedArb,
+        locations: [...repeatedArb.locations, { file: "src/App.tsx", line: 10 }],
       },
     ];
 
     const diff = applyBaseline(nextRun, baseline);
+    // Both regressions must be surfaced as active instead of silently swallowed
     expect(diff.active.map((d) => d.fingerprint)).toEqual([
-      "kanon/undefined-token::src/App.tsx::--nope",
+      "kanon/token-drift::DESIGN.md",
+      "kanon/repeated-arbitrary-value::text-[11px]",
     ]);
-    expect(diff.baselined.map((d) => d.fingerprint)).toEqual(["kanon/token-drift::DESIGN.md"]);
+    expect(diff.active[0]?.items).toEqual(["--new-drift"]);
+    expect(diff.active[1]?.message).toContain("+1 over baselined 5");
     expect(diff.resolved.map((e) => e.fingerprint)).toEqual([
       "kanon/shadow-ui::src/styles/global.css::.cf-panel",
     ]);

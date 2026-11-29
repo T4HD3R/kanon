@@ -1,31 +1,57 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
 import type { CssTokenRecord, TokenReferenceRecord } from "@kanon/core";
 import { type SelectorList, transform } from "lightningcss";
+import { type InlineIgnoreMap, isRuleIgnoredAtLine, parseInlineIgnores } from "./ignore.js";
 import { buildLineIndex, offsetToLine, stripCommentsPreservingLines } from "./line-index.js";
 
+interface CustomClassDeclaration {
+  file: string;
+  line: number;
+  ignoredShadowUi: boolean;
+}
+
 export interface CssScanResult {
+  /** All scanned CSS files in traversal order (entry + locally @imported stylesheets). */
+  cssFiles: string[];
   tokens: CssTokenRecord[];
-  /** All custom properties declared anywhere in CSS (including local component scopes). */
+  /** All custom properties declared anywhere in the CSS graph (including local scopes). */
   definedTokens: Set<string>;
   /** Custom properties referenced via var(--x) without a fallback inside CSS. */
   tokenReferences: TokenReferenceRecord[];
-  /** Custom class names mapped to their first 1-based declaration line in CSS. */
-  customClassLines: Map<string, number>;
+  /** Custom class names mapped to their first 1-based declaration site in CSS. */
+  customClasses: Map<string, CustomClassDeclaration>;
 }
 
 function normalizeCssValue(raw: string): string {
   return raw.trim().replace(/\s+/g, " ");
 }
 
+function normalizeRelPath(rootDir: string, absPath: string): string {
+  return path.relative(rootDir, absPath).replace(/\\/g, "/");
+}
+
 function collectClassNamesFromSelectors(
   selectors: SelectorList,
+  relPath: string,
   line: number,
-  out: Map<string, number>,
+  ignores: InlineIgnoreMap,
+  out: Map<string, CustomClassDeclaration>,
 ): void {
+  const ignoredShadowUi = isRuleIgnoredAtLine(ignores, line, "kanon/shadow-ui");
   for (const selector of selectors) {
     for (const component of selector) {
-      if (component.type === "class" && !out.has(component.name)) {
-        out.set(component.name, Math.max(1, line));
+      if (component.type === "class") {
+        const existing = out.get(component.name);
+        if (!existing) {
+          out.set(component.name, {
+            file: relPath,
+            line: Math.max(1, line),
+            ignoredShadowUi,
+          });
+        } else if (ignoredShadowUi) {
+          existing.ignoredShadowUi = true;
+        }
       }
     }
   }
@@ -53,6 +79,7 @@ function extractCssVarReferences(
   cleanedCss: string,
   relPath: string,
   lineStarts: readonly number[],
+  ignores: InlineIgnoreMap,
 ): TokenReferenceRecord[] {
   const byToken = new Map<string, number[]>();
   // Only flag var(--token) without a fallback value (comma) to avoid false positives on intentional fallbacks
@@ -60,6 +87,9 @@ function extractCssVarReferences(
     const token = match[1];
     if (token) {
       const line = offsetToLine(lineStarts, match.index ?? 0);
+      if (isRuleIgnoredAtLine(ignores, line, "kanon/undefined-token")) {
+        continue;
+      }
       const list = byToken.get(token) ?? [];
       list.push(line);
       byToken.set(token, list);
@@ -111,6 +141,30 @@ function extractAtThemeProps(
   return names;
 }
 
+function extractLocalCssImports(cleanedCss: string, currentAbsPath: string): string[] {
+  const imports: string[] = [];
+  const dir = path.dirname(currentAbsPath);
+  const importRegex = /@import\s+(?:url\(\s*)?(?:"([^"]+)"|'([^']+)')\s*\)?[^;]*;/g;
+
+  for (const match of cleanedCss.matchAll(importRegex)) {
+    const specifier = (match[1] ?? match[2] ?? "").trim();
+    if (!specifier || /^(?:https?:|data:|\/\/)/.test(specifier)) {
+      continue;
+    }
+
+    const candidates = specifier.endsWith(".css")
+      ? [path.resolve(dir, specifier)]
+      : [path.resolve(dir, specifier), path.resolve(dir, `${specifier}.css`)];
+
+    const resolved = candidates.find((cand) => existsSync(cand));
+    if (resolved) {
+      imports.push(resolved);
+    }
+  }
+
+  return imports;
+}
+
 function selectorMatchesRoot(selectors: SelectorList): boolean {
   return selectors.some((sel) =>
     sel.some((comp) => comp.type === "pseudo-class" && comp.kind === "root"),
@@ -121,19 +175,24 @@ function selectorMatchesDark(selectors: SelectorList): boolean {
   return selectors.some((sel) => sel.some((comp) => comp.type === "class" && comp.name === "dark"));
 }
 
-/**
- * Scans a Tailwind v4 / standard CSS entry using LightningCSS (Rust NAPI) for
- * custom class definitions, CSS custom property tokens, and var(--*) references with line numbers.
- */
-export function scanCssFile(absPath: string, relPath: string): CssScanResult {
+interface SingleCssContribution {
+  relPath: string;
+  tokens: CssTokenRecord[];
+  definedTokens: Set<string>;
+  tokenReferences: TokenReferenceRecord[];
+  customClasses: Map<string, CustomClassDeclaration>;
+}
+
+function scanSingleCssFile(absPath: string, relPath: string): SingleCssContribution {
   const cssText = readFileSync(absPath, "utf8");
+  const ignores = parseInlineIgnores(cssText);
   const cleanedCss = stripCommentsPreservingLines(cssText, false);
   const lineStarts = buildLineIndex(cleanedCss);
   const themeMapped = extractAtThemeProps(cleanedCss, lineStarts);
 
   const tokenMap = new Map<string, CssTokenRecord>();
   const definedTokens = new Set<string>();
-  const customClassLines = new Map<string, number>();
+  const customClasses = new Map<string, CustomClassDeclaration>();
 
   const ensureToken = (name: string, line = 1): CssTokenRecord => {
     const existing = tokenMap.get(name);
@@ -145,6 +204,7 @@ export function scanCssFile(absPath: string, relPath: string): CssScanResult {
     }
     const created: CssTokenRecord = {
       name,
+      file: relPath,
       line: Math.max(1, line),
       themeMapped: themeMapped.has(name),
     };
@@ -162,7 +222,7 @@ export function scanCssFile(absPath: string, relPath: string): CssScanResult {
           const selectors = rule.value.selectors;
           // LightningCSS rule.value.loc.line is 0-based; normalize to 1-based line numbers
           const ruleLine = rule.value.loc.line + 1;
-          collectClassNamesFromSelectors(selectors, ruleLine, customClassLines);
+          collectClassNamesFromSelectors(selectors, relPath, ruleLine, ignores, customClasses);
 
           const isRoot = selectorMatchesRoot(selectors);
           const isDark = selectorMatchesDark(selectors);
@@ -238,6 +298,7 @@ export function scanCssFile(absPath: string, relPath: string): CssScanResult {
     for (const prop of extractCustomPropsWithLines(body, bodyStart, lineStarts)) {
       definedTokens.add(prop.name);
       const token = ensureToken(prop.name, prop.line);
+      token.file = relPath;
       token.line = prop.line;
       token.lightValue = prop.value;
     }
@@ -256,12 +317,98 @@ export function scanCssFile(absPath: string, relPath: string): CssScanResult {
     ensureToken(name, line);
   }
 
-  customClassLines.delete("dark");
+  customClasses.delete("dark");
 
   return {
-    tokens: [...tokenMap.values()].toSorted((a, b) => a.name.localeCompare(b.name)),
+    relPath,
+    tokens: [...tokenMap.values()],
     definedTokens,
-    tokenReferences: extractCssVarReferences(cleanedCss, relPath, lineStarts),
-    customClassLines,
+    tokenReferences: extractCssVarReferences(cleanedCss, relPath, lineStarts, ignores),
+    customClasses,
+  };
+}
+
+/**
+ * Recursively scans one or more CSS entry files and all locally `@import`ed stylesheets
+ * using LightningCSS (Rust NAPI), preserving CSS cascade order and exact `file:line` sites.
+ */
+export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]): CssScanResult {
+  const visited = new Set<string>();
+  const orderedFiles: string[] = [];
+
+  const visit = (absPath: string) => {
+    const canonical = path.resolve(absPath);
+    if (visited.has(canonical) || !existsSync(canonical)) {
+      return;
+    }
+    visited.add(canonical);
+
+    const raw = readFileSync(canonical, "utf8");
+    const cleaned = stripCommentsPreservingLines(raw, false);
+    // Visit imported sheets first to approximate CSS cascade order
+    for (const importedAbs of extractLocalCssImports(cleaned, canonical)) {
+      visit(importedAbs);
+    }
+    orderedFiles.push(canonical);
+  };
+
+  for (const rel of entryRelPaths) {
+    if (rel.trim().length === 0) {
+      continue;
+    }
+    visit(path.resolve(rootDir, rel));
+  }
+
+  const cssFiles: string[] = [];
+  const mergedTokens = new Map<string, CssTokenRecord>();
+  const definedTokens = new Set<string>();
+  const tokenReferences: TokenReferenceRecord[] = [];
+  const customClasses = new Map<string, CustomClassDeclaration>();
+
+  for (const absPath of orderedFiles) {
+    const relPath = normalizeRelPath(rootDir, absPath);
+    cssFiles.push(relPath);
+    const contrib = scanSingleCssFile(absPath, relPath);
+
+    for (const tok of contrib.definedTokens) {
+      definedTokens.add(tok);
+    }
+    tokenReferences.push(...contrib.tokenReferences);
+
+    for (const tok of contrib.tokens) {
+      const existing = mergedTokens.get(tok.name);
+      if (!existing) {
+        mergedTokens.set(tok.name, { ...tok });
+      } else {
+        if (tok.lightValue) {
+          existing.lightValue = tok.lightValue;
+          existing.file = tok.file;
+          existing.line = tok.line;
+        }
+        if (tok.darkValue) {
+          existing.darkValue = tok.darkValue;
+        }
+        if (tok.themeMapped) {
+          existing.themeMapped = true;
+        }
+      }
+    }
+
+    for (const [clsName, decl] of contrib.customClasses) {
+      const existing = customClasses.get(clsName);
+      if (!existing) {
+        customClasses.set(clsName, { ...decl });
+      } else if (decl.ignoredShadowUi) {
+        existing.ignoredShadowUi = true;
+      }
+    }
+  }
+
+  return {
+    cssFiles,
+    tokens: [...mergedTokens.values()].toSorted((a, b) => a.name.localeCompare(b.name)),
+    definedTokens,
+    tokenReferences,
+    customClasses,
   };
 }

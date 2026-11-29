@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import type { PrimitiveRecord, ScannedFileRecord, TokenReferenceRecord } from "@kanon/core";
 import { parseSync, Visitor } from "oxc-parser";
+import { type PathAliasMapping, resolveAliasSpecifier } from "./config-discovery.js";
+import { type InlineIgnoreMap, isRuleIgnoredAtLine, parseInlineIgnores } from "./ignore.js";
 import { buildLineIndex, offsetToLine, stripCommentsPreservingLines } from "./line-index.js";
 
 const RAW_INTERACTIVE_TAGS = new Set(["button", "input", "select", "textarea", "table"]);
@@ -10,8 +12,19 @@ const ARBITRARY_TW_REGEX =
 const TW_V4_VAR_SHORTHAND_REGEX =
   /\b(?:[a-z0-9-]+:)*(?:bg|text|border|ring|outline|fill|stroke|from|via|to|shadow|decoration|accent|caret|divide)-\((--[a-zA-Z0-9_-]+)\)/g;
 
+const CLASS_HELPER_NAMES = new Set(["cn", "clsx", "cx", "twMerge", "classNames", "classnames"]);
+const VARIANT_HELPER_NAMES = new Set(["cva", "tv"]);
+
 function normalizeRelPath(rootDir: string, absPath: string): string {
   return path.relative(rootDir, absPath).replace(/\\/g, "/");
+}
+
+function toPosix(p: string): string {
+  return p.replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+function stripExt(name: string): string {
+  return name.replace(/\.(?:tsx|ts|jsx|js|mjs|cjs)$/, "");
 }
 
 function splitAstroFile(source: string): {
@@ -30,7 +43,68 @@ function splitAstroFile(source: string): {
   };
 }
 
-function extractCvaVariants(
+function extractVariantsFromObject(optionsArg: unknown, variants: Set<string>): void {
+  if (!optionsArg || typeof optionsArg !== "object") {
+    return;
+  }
+  const obj = optionsArg as { type?: string; properties?: Array<Record<string, unknown>> };
+  if (obj.type !== "ObjectExpression" || !Array.isArray(obj.properties)) {
+    return;
+  }
+  for (const prop of obj.properties) {
+    const key = prop["key"] as { type?: string; name?: string } | undefined;
+    const val = prop["value"] as
+      | { type?: string; properties?: Array<Record<string, unknown>> }
+      | undefined;
+    if (
+      prop["type"] === "Property" &&
+      key?.type === "Identifier" &&
+      key.name === "variants" &&
+      val?.type === "ObjectExpression" &&
+      Array.isArray(val.properties)
+    ) {
+      for (const variantGroup of val.properties) {
+        if (variantGroup["type"] !== "Property") {
+          continue;
+        }
+        const vgKey = variantGroup["key"] as
+          | { type?: string; name?: string; value?: unknown }
+          | undefined;
+        const groupName =
+          vgKey?.type === "Identifier"
+            ? vgKey.name
+            : vgKey?.type === "Literal"
+              ? String(vgKey.value)
+              : undefined;
+        const vgVal = variantGroup["value"] as
+          | { type?: string; properties?: Array<Record<string, unknown>> }
+          | undefined;
+        if (!groupName || vgVal?.type !== "ObjectExpression" || !Array.isArray(vgVal.properties)) {
+          continue;
+        }
+        for (const opt of vgVal.properties) {
+          if (opt["type"] !== "Property") {
+            continue;
+          }
+          const optKey = opt["key"] as
+            | { type?: string; name?: string; value?: unknown }
+            | undefined;
+          const optName =
+            optKey?.type === "Identifier"
+              ? optKey.name
+              : optKey?.type === "Literal"
+                ? String(optKey.value)
+                : undefined;
+          if (optName) {
+            variants.add(`${groupName}:${optName}`);
+          }
+        }
+      }
+    }
+  }
+}
+
+function extractPrimitiveMeta(
   sourceText: string,
   filename: string,
   lineStarts: readonly number[],
@@ -57,49 +131,13 @@ function extractCvaVariants(
 
   const visitor = new Visitor({
     CallExpression(node) {
-      if (node.callee.type !== "Identifier" || node.callee.name !== "cva") {
+      if (node.callee.type !== "Identifier") {
         return;
       }
-      const optionsArg = node.arguments[1];
-      if (!optionsArg || optionsArg.type !== "ObjectExpression") {
-        return;
-      }
-      for (const prop of optionsArg.properties) {
-        if (
-          prop.type === "Property" &&
-          prop.key.type === "Identifier" &&
-          prop.key.name === "variants" &&
-          prop.value.type === "ObjectExpression"
-        ) {
-          for (const variantGroup of prop.value.properties) {
-            if (variantGroup.type !== "Property") {
-              continue;
-            }
-            const groupName =
-              variantGroup.key.type === "Identifier"
-                ? variantGroup.key.name
-                : variantGroup.key.type === "Literal"
-                  ? String(variantGroup.key.value)
-                  : undefined;
-            if (!groupName || variantGroup.value.type !== "ObjectExpression") {
-              continue;
-            }
-            for (const opt of variantGroup.value.properties) {
-              if (opt.type !== "Property") {
-                continue;
-              }
-              const optName =
-                opt.key.type === "Identifier"
-                  ? opt.key.name
-                  : opt.key.type === "Literal"
-                    ? String(opt.key.value)
-                    : undefined;
-              if (optName) {
-                variants.add(`${groupName}:${optName}`);
-              }
-            }
-          }
-        }
+      if (node.callee.name === "cva") {
+        extractVariantsFromObject(node.arguments[1], variants);
+      } else if (node.callee.name === "tv") {
+        extractVariantsFromObject(node.arguments[0], variants);
       }
     },
   });
@@ -119,14 +157,15 @@ export interface PrimitiveScanResult {
 }
 
 /**
- * Scans a UI primitive file (e.g. src/components/ui/button.tsx) using oxc-parser.
+ * Scans a UI primitive file (e.g. src/components/ui/button.tsx) using oxc-parser,
+ * extracting exports and both `cva(...)` and `tv(...)` variant definitions.
  */
 export function scanPrimitiveFile(rootDir: string, absPath: string): PrimitiveScanResult {
   const source = readFileSync(absPath, "utf8");
   const lineStarts = buildLineIndex(source);
   const relPath = normalizeRelPath(rootDir, absPath);
   const name = path.basename(absPath, path.extname(absPath));
-  const { exports, variants, firstExportLine } = extractCvaVariants(source, absPath, lineStarts);
+  const { exports, variants, firstExportLine } = extractPrimitiveMeta(source, absPath, lineStarts);
   const definedInlineTokens = extractInlineTokenAssignments(source);
 
   return {
@@ -142,6 +181,17 @@ export function scanPrimitiveFile(rootDir: string, absPath: string): PrimitiveSc
   };
 }
 
+export interface UiImportContext {
+  rootDir: string;
+  uiDirAbs: string;
+  uiDirNorm: string;
+  uiImportAliases: readonly string[];
+  pathAliases: readonly PathAliasMapping[];
+  knownPrimitives: ReadonlySet<string>;
+  /** Export symbol name -> primitive file name (e.g. "CardHeader" -> "card"). */
+  exportToPrimitive: ReadonlyMap<string, string>;
+}
+
 interface LocatedMatch {
   value: string;
   line: number;
@@ -153,6 +203,8 @@ export interface FileScanContribution {
   classTokens: LocatedMatch[];
   tokenReferences: TokenReferenceRecord[];
   definedInlineTokens: string[];
+  ignoredGodView: boolean;
+  ignoredStateSoup: boolean;
 }
 
 function extractInlineTokenAssignments(source: string): string[] {
@@ -174,12 +226,16 @@ function extractSourceTokenReferences(
   source: string,
   relPath: string,
   lineStarts: readonly number[],
+  ignores: InlineIgnoreMap,
 ): TokenReferenceRecord[] {
   const byToken = new Map<string, number[]>();
   const cleaned = stripCommentsPreservingLines(source, true);
 
   const pushRef = (token: string, offset: number) => {
     const line = offsetToLine(lineStarts, offset);
+    if (isRuleIgnoredAtLine(ignores, line, "kanon/undefined-token")) {
+      return;
+    }
     const list = byToken.get(token) ?? [];
     list.push(line);
     byToken.set(token, list);
@@ -211,12 +267,16 @@ function extractClassTokensFromMarkup(
   markup: string,
   baseOffset: number,
   lineStarts: readonly number[],
+  ignores: InlineIgnoreMap,
 ): LocatedMatch[] {
   const tokens: LocatedMatch[] = [];
   const attrRegex = /\bclass(?:Name)?\s*=\s*(?:"([^"]*)"|'([^']*)'|\{`([^`]*)`\})/g;
   for (const match of markup.matchAll(attrRegex)) {
     const raw = match[1] ?? match[2] ?? match[3] ?? "";
     const line = offsetToLine(lineStarts, baseOffset + (match.index ?? 0));
+    if (isRuleIgnoredAtLine(ignores, line, "kanon/shadow-ui")) {
+      continue;
+    }
     for (const part of raw.split(/\s+/)) {
       if (part.length > 0 && !part.includes("${")) {
         tokens.push({ value: part, line });
@@ -226,34 +286,332 @@ function extractClassTokensFromMarkup(
   return tokens;
 }
 
-function extractUiImportName(specifier: string, uiDirNorm: string): string | undefined {
-  const normalized = specifier.replace(/\\/g, "/");
-  const tail = uiDirNorm.replace(/^src\//, "");
-  const patterns = [
-    new RegExp(`(?:^|/)${tail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/([^/.]+)`),
-    /(?:^|\/)ui\/([^/.]+)/,
-  ];
-  for (const pattern of patterns) {
-    const match = normalized.match(pattern);
-    if (match?.[1]) {
-      return match[1];
-    }
+function getCalleeName(callee: unknown): string | undefined {
+  if (!callee || typeof callee !== "object") {
+    return undefined;
+  }
+  const node = callee as {
+    type?: string;
+    name?: string;
+    property?: { type?: string; name?: string };
+  };
+  if (node.type === "Identifier") {
+    return node.name;
+  }
+  if (node.type === "MemberExpression" && node.property?.type === "Identifier") {
+    return node.property.name;
   }
   return undefined;
 }
 
+function collectClassTokensFromAstNode(
+  node: unknown,
+  lineStarts: readonly number[],
+  ignores: InlineIgnoreMap,
+  seenKeys: Set<string>,
+  out: LocatedMatch[],
+  objectKeysAreClasses: boolean,
+): void {
+  if (!node || typeof node !== "object") {
+    return;
+  }
+  const ast = node as Record<string, unknown>;
+  const type = ast["type"];
+  const start = typeof ast["start"] === "number" ? ast["start"] : 0;
+
+  const emitString = (raw: string, offset: number) => {
+    const line = offsetToLine(lineStarts, offset);
+    if (isRuleIgnoredAtLine(ignores, line, "kanon/shadow-ui")) {
+      return;
+    }
+    for (const part of raw.split(/\s+/)) {
+      if (part.length === 0) {
+        continue;
+      }
+      const dedupeKey = `${offset}:${part}`;
+      if (seenKeys.has(dedupeKey)) {
+        continue;
+      }
+      seenKeys.add(dedupeKey);
+      out.push({ value: part, line });
+    }
+  };
+
+  if (type === "Literal" && typeof ast["value"] === "string") {
+    emitString(ast["value"], start);
+    return;
+  }
+
+  if (type === "JSXExpressionContainer") {
+    collectClassTokensFromAstNode(
+      ast["expression"],
+      lineStarts,
+      ignores,
+      seenKeys,
+      out,
+      objectKeysAreClasses,
+    );
+    return;
+  }
+
+  if (type === "TemplateLiteral") {
+    const quasis = ast["quasis"];
+    if (Array.isArray(quasis)) {
+      for (const q of quasis) {
+        const quasi = q as { start?: number; value?: { raw?: string } };
+        if (typeof quasi.value?.raw === "string") {
+          emitString(quasi.value.raw, quasi.start ?? start);
+        }
+      }
+    }
+    const expressions = ast["expressions"];
+    if (Array.isArray(expressions)) {
+      for (const expr of expressions) {
+        collectClassTokensFromAstNode(
+          expr,
+          lineStarts,
+          ignores,
+          seenKeys,
+          out,
+          objectKeysAreClasses,
+        );
+      }
+    }
+    return;
+  }
+
+  if (type === "ConditionalExpression") {
+    collectClassTokensFromAstNode(
+      ast["consequent"],
+      lineStarts,
+      ignores,
+      seenKeys,
+      out,
+      objectKeysAreClasses,
+    );
+    collectClassTokensFromAstNode(
+      ast["alternate"],
+      lineStarts,
+      ignores,
+      seenKeys,
+      out,
+      objectKeysAreClasses,
+    );
+    return;
+  }
+
+  if (type === "LogicalExpression" || type === "BinaryExpression") {
+    collectClassTokensFromAstNode(
+      ast["left"],
+      lineStarts,
+      ignores,
+      seenKeys,
+      out,
+      objectKeysAreClasses,
+    );
+    collectClassTokensFromAstNode(
+      ast["right"],
+      lineStarts,
+      ignores,
+      seenKeys,
+      out,
+      objectKeysAreClasses,
+    );
+    return;
+  }
+
+  if (type === "ArrayExpression") {
+    const elements = ast["elements"];
+    if (Array.isArray(elements)) {
+      for (const el of elements) {
+        collectClassTokensFromAstNode(el, lineStarts, ignores, seenKeys, out, objectKeysAreClasses);
+      }
+    }
+    return;
+  }
+
+  if (type === "ObjectExpression") {
+    const properties = ast["properties"];
+    if (!Array.isArray(properties)) {
+      return;
+    }
+    for (const p of properties) {
+      const prop = p as Record<string, unknown>;
+      if (prop["type"] !== "Property") {
+        continue;
+      }
+      if (objectKeysAreClasses) {
+        const key = prop["key"] as
+          | { type?: string; value?: unknown; name?: string; start?: number }
+          | undefined;
+        if (key?.type === "Literal" && typeof key.value === "string") {
+          emitString(key.value, key.start ?? start);
+        } else if (
+          key?.type === "Identifier" &&
+          typeof key.name === "string" &&
+          !prop["computed"]
+        ) {
+          emitString(key.name, key.start ?? start);
+        }
+      } else {
+        collectClassTokensFromAstNode(prop["value"], lineStarts, ignores, seenKeys, out, false);
+      }
+    }
+    return;
+  }
+
+  if (type === "CallExpression") {
+    const calleeName = getCalleeName(ast["callee"]);
+    const args = ast["arguments"];
+    if (!Array.isArray(args)) {
+      return;
+    }
+    if (calleeName && CLASS_HELPER_NAMES.has(calleeName)) {
+      for (const arg of args) {
+        collectClassTokensFromAstNode(arg, lineStarts, ignores, seenKeys, out, true);
+      }
+    } else if (calleeName && VARIANT_HELPER_NAMES.has(calleeName)) {
+      for (const arg of args) {
+        collectClassTokensFromAstNode(arg, lineStarts, ignores, seenKeys, out, false);
+      }
+    }
+  }
+}
+
+function matchPathAgainstUiDir(
+  candidateAbs: string,
+  importedNames: readonly string[],
+  ctx: UiImportContext,
+): string[] {
+  const rel = toPosix(path.relative(ctx.uiDirAbs, candidateAbs));
+  const matched: string[] = [];
+
+  // Direct barrel import (e.g. `@/components/ui` or `@/components/ui/index`)
+  if (rel === "" || rel === "." || /^index(?:\.[tj]sx?)?$/.test(rel)) {
+    for (const name of importedNames) {
+      const prim = ctx.exportToPrimitive.get(name);
+      if (prim) {
+        matched.push(prim);
+      }
+    }
+    return matched;
+  }
+
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    return matched;
+  }
+
+  const firstSeg = stripExt(rel.split("/")[0] ?? "");
+  if (firstSeg && ctx.knownPrimitives.has(firstSeg)) {
+    matched.push(firstSeg);
+  }
+  return matched;
+}
+
+function resolveUiPrimitivesFromImport(
+  specifier: string,
+  importedNames: readonly string[],
+  sourceAbsPath: string,
+  ctx: UiImportContext,
+): string[] {
+  const normSpec = toPosix(specifier);
+  const found = new Set<string>();
+
+  // 1. Explicit UI import aliases (from components.json / config.uiImportAliases)
+  for (const rawAlias of ctx.uiImportAliases) {
+    const alias = toPosix(rawAlias);
+    if (!alias) {
+      continue;
+    }
+    if (normSpec === alias || normSpec === `${alias}/index`) {
+      for (const name of importedNames) {
+        const prim = ctx.exportToPrimitive.get(name);
+        if (prim) {
+          found.add(prim);
+        }
+      }
+    } else if (normSpec.startsWith(`${alias}/`)) {
+      const rest = normSpec.slice(alias.length + 1);
+      const firstSeg = stripExt(rest.split("/")[0] ?? "");
+      if (firstSeg && ctx.knownPrimitives.has(firstSeg)) {
+        found.add(firstSeg);
+      }
+    }
+  }
+  if (found.size > 0) {
+    return [...found];
+  }
+
+  // 2. TypeScript tsconfig.json paths aliases
+  const aliasTargets = resolveAliasSpecifier(normSpec, ctx.pathAliases);
+  for (const relTarget of aliasTargets) {
+    const candidateAbs = path.resolve(ctx.rootDir, relTarget);
+    for (const prim of matchPathAgainstUiDir(candidateAbs, importedNames, ctx)) {
+      found.add(prim);
+    }
+  }
+  if (found.size > 0) {
+    return [...found];
+  }
+
+  // 3. Relative filesystem imports
+  if (normSpec.startsWith(".")) {
+    const candidateAbs = path.resolve(path.dirname(sourceAbsPath), normSpec);
+    for (const prim of matchPathAgainstUiDir(candidateAbs, importedNames, ctx)) {
+      found.add(prim);
+    }
+    if (found.size > 0) {
+      return [...found];
+    }
+  }
+
+  // 4. Fallback suffix match (when tsconfig/components.json are absent)
+  const tail = ctx.uiDirNorm.replace(/^src\//, "");
+  const escapedTail = tail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const barrelRegex = new RegExp(`(?:^|/)${escapedTail}(?:/index)?$`);
+  if (barrelRegex.test(normSpec)) {
+    for (const name of importedNames) {
+      const prim = ctx.exportToPrimitive.get(name);
+      if (prim) {
+        found.add(prim);
+      }
+    }
+    return [...found];
+  }
+
+  const subPatterns = [new RegExp(`(?:^|/)${escapedTail}/([^/.]+)`), /(?:^|\/)ui\/([^/.]+)/];
+  for (const pattern of subPatterns) {
+    const match = normSpec.match(pattern);
+    const prim = match?.[1];
+    if (prim && ctx.knownPrimitives.has(prim)) {
+      found.add(prim);
+    }
+  }
+
+  return [...found];
+}
+
+function collectStaticImportNames(
+  entries: ReadonlyArray<{ importName: { name?: string | null } }>,
+): string[] {
+  const names: string[] = [];
+  for (const entry of entries) {
+    if (entry.importName.name) {
+      names.push(entry.importName.name);
+    }
+  }
+  return names;
+}
+
 /**
- * Scans a business source file (.ts/.tsx/.js/.jsx/.astro) with oxc-parser and exact line mapping.
+ * Scans a business source file (.ts/.tsx/.js/.jsx/.astro) with oxc-parser,
+ * AST-based class extraction, barrel/alias UI import resolution, and reasoned inline ignores.
  */
-export function scanSourceFile(
-  rootDir: string,
-  absPath: string,
-  uiDirNorm: string,
-  knownPrimitives: ReadonlySet<string>,
-): FileScanContribution {
+export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanContribution {
   const source = readFileSync(absPath, "utf8");
+  const ignores = parseInlineIgnores(source);
   const lineStarts = buildLineIndex(source);
-  const relPath = normalizeRelPath(rootDir, absPath);
+  const relPath = normalizeRelPath(ctx.rootDir, absPath);
   const lines = source.length === 0 ? 0 : lineStarts.length;
   const isAstro = absPath.endsWith(".astro");
 
@@ -264,14 +622,20 @@ export function scanSourceFile(
   let firstUseStateLine: number | undefined;
   let inlineStyleCount = 0;
   const classTokens: LocatedMatch[] = [];
+  const seenClassKeys = new Set<string>();
 
   const recordRawTag = (tag: string, offset: number) => {
-    if (RAW_INTERACTIVE_TAGS.has(tag)) {
-      rawInteractiveTags[tag] = (rawInteractiveTags[tag] ?? 0) + 1;
-      const list = rawInteractiveTagLines[tag] ?? [];
-      list.push(offsetToLine(lineStarts, offset));
-      rawInteractiveTagLines[tag] = list;
+    if (!RAW_INTERACTIVE_TAGS.has(tag)) {
+      return;
     }
+    const line = offsetToLine(lineStarts, offset);
+    if (isRuleIgnoredAtLine(ignores, line, "kanon/shadow-ui")) {
+      return;
+    }
+    rawInteractiveTags[tag] = (rawInteractiveTags[tag] ?? 0) + 1;
+    const list = rawInteractiveTagLines[tag] ?? [];
+    list.push(line);
+    rawInteractiveTagLines[tag] = list;
   };
 
   if (isAstro) {
@@ -279,8 +643,13 @@ export function scanSourceFile(
     if (frontmatter.trim().length > 0) {
       const parsed = parseSync(`${absPath}.ts`, frontmatter);
       for (const imp of parsed.module.staticImports) {
-        const prim = extractUiImportName(imp.moduleRequest.value, uiDirNorm);
-        if (prim && knownPrimitives.has(prim)) {
+        const importedNames = collectStaticImportNames(imp.entries);
+        for (const prim of resolveUiPrimitivesFromImport(
+          imp.moduleRequest.value,
+          importedNames,
+          absPath,
+          ctx,
+        )) {
           uiImports.add(prim);
         }
       }
@@ -291,28 +660,44 @@ export function scanSourceFile(
       }
     }
     inlineStyleCount = [...template.matchAll(/\bstyle\s*=\s*["'{]/g)].length;
-    classTokens.push(...extractClassTokensFromMarkup(template, templateOffset, lineStarts));
+    classTokens.push(
+      ...extractClassTokensFromMarkup(template, templateOffset, lineStarts, ignores),
+    );
   } else {
     const parsed = parseSync(absPath, source);
     for (const imp of parsed.module.staticImports) {
-      const prim = extractUiImportName(imp.moduleRequest.value, uiDirNorm);
-      if (prim && knownPrimitives.has(prim)) {
+      const importedNames = collectStaticImportNames(imp.entries);
+      for (const prim of resolveUiPrimitivesFromImport(
+        imp.moduleRequest.value,
+        importedNames,
+        absPath,
+        ctx,
+      )) {
         uiImports.add(prim);
       }
     }
 
     const visitor = new Visitor({
       CallExpression(node) {
-        const isUseState =
-          (node.callee.type === "Identifier" && node.callee.name === "useState") ||
-          (node.callee.type === "MemberExpression" &&
-            node.callee.property.type === "Identifier" &&
-            node.callee.property.name === "useState");
-        if (isUseState) {
+        const calleeName = getCalleeName(node.callee);
+        if (calleeName === "useState") {
           useStateCount += 1;
           if (firstUseStateLine === undefined) {
             firstUseStateLine = offsetToLine(lineStarts, node.start);
           }
+        }
+        if (
+          calleeName &&
+          (CLASS_HELPER_NAMES.has(calleeName) || VARIANT_HELPER_NAMES.has(calleeName))
+        ) {
+          collectClassTokensFromAstNode(
+            node,
+            lineStarts,
+            ignores,
+            seenClassKeys,
+            classTokens,
+            CLASS_HELPER_NAMES.has(calleeName),
+          );
         }
       },
       JSXOpeningElement(node) {
@@ -325,21 +710,32 @@ export function scanSourceFile(
           }
           if (attr.name.name === "style") {
             inlineStyleCount += 1;
+          } else if (attr.name.name === "className" || attr.name.name === "class") {
+            collectClassTokensFromAstNode(
+              attr.value,
+              lineStarts,
+              ignores,
+              seenClassKeys,
+              classTokens,
+              true,
+            );
           }
         }
       },
     });
     visitor.visit(parsed.program);
-    // Extract class/className tokens once from source with exact lines (covers literals and template literals)
-    classTokens.push(...extractClassTokensFromMarkup(source, 0, lineStarts));
   }
 
   const cleanedForArb = stripCommentsPreservingLines(source, !isAstro);
   const arbitraryValues: LocatedMatch[] = [];
   for (const match of cleanedForArb.matchAll(ARBITRARY_TW_REGEX)) {
+    const line = offsetToLine(lineStarts, match.index ?? 0);
+    if (isRuleIgnoredAtLine(ignores, line, "kanon/repeated-arbitrary-value")) {
+      continue;
+    }
     arbitraryValues.push({
       value: match[0],
-      line: offsetToLine(lineStarts, match.index ?? 0),
+      line,
     });
   }
 
@@ -356,7 +752,11 @@ export function scanSourceFile(
     },
     arbitraryValues,
     classTokens,
-    tokenReferences: extractSourceTokenReferences(source, relPath, lineStarts),
+    tokenReferences: extractSourceTokenReferences(source, relPath, lineStarts, ignores),
     definedInlineTokens: extractInlineTokenAssignments(source),
+    ignoredGodView: isRuleIgnoredAtLine(ignores, 1, "kanon/god-view"),
+    ignoredStateSoup:
+      firstUseStateLine !== undefined &&
+      isRuleIgnoredAtLine(ignores, firstUseStateLine, "kanon/state-soup"),
   };
 }
