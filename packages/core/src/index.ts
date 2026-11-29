@@ -5,6 +5,7 @@ export const KANON_DIR = ".kanon" as const;
 export const KANON_PATHS = {
   dir: KANON_DIR,
   config: `${KANON_DIR}/config.json`,
+  baseline: `${KANON_DIR}/baseline.json`,
   tokens: `${KANON_DIR}/tokens.json`,
   specsDir: `${KANON_DIR}/specs`,
   assets: `${KANON_DIR}/assets.json`,
@@ -13,13 +14,17 @@ export const KANON_PATHS = {
   inventory: `${KANON_DIR}/.cache/inventory.json`,
   context: `${KANON_DIR}/.cache/context.md`,
   report: `${KANON_DIR}/.cache/report.json`,
+  reportHtml: `${KANON_DIR}/.cache/report.html`,
   verifyDir: `${KANON_DIR}/.cache/verify`,
 } as const;
 
 export const SurfaceProfileSchema = z.enum(["marketing", "workspace", "admin", "mobile"]);
 export type SurfaceProfile = z.infer<typeof SurfaceProfileSchema>;
 
-export const RuleSeveritySchema = z.enum(["off", "warn", "error"]);
+export const DiagnosticSeveritySchema = z.enum(["advisory", "warn", "error"]);
+export type DiagnosticSeverity = z.infer<typeof DiagnosticSeveritySchema>;
+
+export const RuleSeveritySchema = z.enum(["off", "advisory", "warn", "error"]);
 export type RuleSeverity = z.infer<typeof RuleSeveritySchema>;
 
 export const RequiredViewStateSchema = z.enum([
@@ -53,35 +58,31 @@ export const KanonConfigSchema = z.object({
     ]),
   rules: z
     .object({
-      unusedPrimitives: RuleSeveritySchema.default("warn"),
-      shadowUi: RuleSeveritySchema.default("error"),
       tokenDrift: RuleSeveritySchema.default("error"),
+      undefinedToken: RuleSeveritySchema.default("error"),
+      shadowUi: RuleSeveritySchema.default("warn"),
+      unusedPrimitives: RuleSeveritySchema.default("warn"),
       repeatedArbitraryValues: RuleSeveritySchema.default("warn"),
       arbitraryValueMinCount: z.number().int().min(2).default(5),
-      missingStateMatrix: RuleSeveritySchema.default("warn"),
+      godView: RuleSeveritySchema.default("advisory"),
       godViewMaxLines: z.number().int().positive().default(400),
+      stateSoup: RuleSeveritySchema.default("advisory"),
       maxUseStatePerComponent: z.number().int().min(3).default(5),
     })
     .default({
-      unusedPrimitives: "warn",
-      shadowUi: "error",
       tokenDrift: "error",
+      undefinedToken: "error",
+      shadowUi: "warn",
+      unusedPrimitives: "warn",
       repeatedArbitraryValues: "warn",
       arbitraryValueMinCount: 5,
-      missingStateMatrix: "warn",
+      godView: "advisory",
       godViewMaxLines: 400,
+      stateSoup: "advisory",
       maxUseStatePerComponent: 5,
     }),
-  assets: z
-    .object({
-      outputDir: z.string().default("public/generated"),
-      provider: z.enum(["comfyui", "cloud", "none"]).default("none"),
-      endpoint: z.string().optional(),
-    })
-    .default({
-      outputDir: "public/generated",
-      provider: "none",
-    }),
+  /** Additional custom property names/prefixes treated as defined externally (e.g. third-party libs). */
+  knownExternalTokens: z.array(z.string()).default([]),
 });
 export type KanonConfig = z.infer<typeof KanonConfigSchema>;
 
@@ -157,6 +158,13 @@ export const DocTokenRecordSchema = z.object({
 });
 export type DocTokenRecord = z.infer<typeof DocTokenRecordSchema>;
 
+export const TokenReferenceRecordSchema = z.object({
+  token: z.string().min(1),
+  file: z.string().min(1),
+  count: z.number().int().positive(),
+});
+export type TokenReferenceRecord = z.infer<typeof TokenReferenceRecordSchema>;
+
 export const CustomCssClassRecordSchema = z.object({
   className: z.string().min(1),
   file: z.string().min(1),
@@ -192,6 +200,7 @@ export const InventorySchema = z.object({
   primitives: z.array(PrimitiveRecordSchema),
   cssTokens: z.array(CssTokenRecordSchema),
   docTokens: z.array(DocTokenRecordSchema),
+  tokenReferences: z.array(TokenReferenceRecordSchema),
   customCssClasses: z.array(CustomCssClassRecordSchema),
   arbitraryValues: z.array(ArbitraryValueRecordSchema),
   files: z.array(ScannedFileRecordSchema),
@@ -200,10 +209,28 @@ export type Inventory = z.infer<typeof InventorySchema>;
 
 export const DiagnosticSchema = z.object({
   ruleId: z.string().min(1),
-  severity: z.enum(["warn", "error"]),
+  severity: DiagnosticSeveritySchema,
   file: z.string().min(1),
+  /** Stable identifier used for baseline freezing across line-number shifts. */
+  fingerprint: z.string().min(1),
   line: z.number().int().positive().optional(),
   message: z.string().min(1),
   suggestion: z.string().optional(),
 });
 export type Diagnostic = z.infer<typeof DiagnosticSchema>;
+
+export const BaselineEntrySchema = z.object({
+  fingerprint: z.string().min(1),
+  ruleId: z.string().min(1),
+  file: z.string().min(1),
+  severity: DiagnosticSeveritySchema,
+});
+export type BaselineEntry = z.infer<typeof BaselineEntrySchema>;
+
+export const BaselineSchema = z.object({
+  $schema: z.string().optional(),
+  version: z.literal(1).default(1),
+  updatedAt: z.string().datetime(),
+  entries: z.array(BaselineEntrySchema).default([]),
+});
+export type Baseline = z.infer<typeof BaselineSchema>;

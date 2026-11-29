@@ -1,70 +1,74 @@
 # Kanon
 
-> The canonical UI engineering harness and asset pipeline for AI coding agents.
+> Keep AI coding agents faithful to your existing design system.
 
-Most AI UI skills only help you generate a flashy one-off landing page. The moment an AI agent enters a real, long-lived codebase—with existing components, semantic tokens, multiple surfaces, and asynchronous states—it drifts into **engineering-grade AI slop**:
+Most AI UI skills only help you generate a one-off landing page. The moment an AI agent enters a real, long-lived codebase—with existing primitives, semantic tokens, and design docs—it drifts into **engineering-grade AI slop**:
 
 - **Doc-to-code drift**: `DESIGN.md` says one token, `global.css` ships another.
-- **Shadow component systems**: 25 shadcn/Base UI primitives installed, yet the agent bypasses them with hand-rolled CSS classes and raw `<div/button>` wrappers.
-- **Happy-path tunnel vision**: Data views ship without explicit `loading`, `empty`, `error`, or overflow states.
-- **Disconnected visuals**: Stock photos and inconsistent illustrations across sessions.
+- **Undefined tokens**: Components reference `var(--accent-text)` or `bg-(--ghost-surface)` that do not exist.
+- **Shadow component systems**: 25 shadcn/Base UI primitives installed, yet the agent bypasses them with hand-rolled CSS classes (`.cf-panel`, `.cf-table`) and raw `<button>`/`<table>` markup.
+- **Repeated arbitrary values**: `text-[11px]` copy-pasted 70 times instead of a semantic `@theme` token.
 
-**Kanon** turns those implicit frontend engineering standards into a fast, deterministic, repo-aware harness for `React + TypeScript + Tailwind CSS v4 + shadcn/ui` (Radix UI, Base UI, and third-party registries).
+**Kanon** is a fast, repo-aware design-system guardrail for `React + TypeScript + Tailwind CSS v4 + shadcn/ui` (Radix UI, Base UI, and third-party registries). It runs zero-config in milliseconds via Rust-backed parsers (`oxc-parser`, `lightningcss`, `fdir`) and supports **baseline freezing** so legacy repositories only block CI on new drift.
 
 ## How Kanon Fits With `@shadcn/lint`
 
 Kanon complements—rather than duplicates—single-file Tailwind linters such as `oxlint` + `@shadcn/lint`:
 
 - **`@shadcn/lint` + `oxlint`**: Single-file class rules (`no-arbitrary-values`, `no-restyle`).
-- **Kanon**: Repository-wide component inventory, shadow-UI detection, token drift checks, explicit UI state-matrix specs, multi-state Playwright contact-sheet verification, and style-locked local/cloud asset generation.
+- **Kanon**: Repository-wide component inventory, token source-of-truth & undefined-token checks, shadow-UI detection, baseline debt freezing, and derived agent context.
+
+## Severity Philosophy (Provable Errors Only)
+
+| Tier           | Fails CI? | Default Rules                                                                 | Rationale                                                                                  |
+| :------------- | :-------: | :---------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------- |
+| **`error`**    |    Yes    | `kanon/token-drift`, `kanon/undefined-token`                                  | 100% objective, provable mismatches                                                        |
+| **`warn`**     |    No     | `kanon/shadow-ui`, `kanon/unused-primitive`, `kanon/repeated-arbitrary-value` | High-signal governance smells that may have intentional exceptions                         |
+| **`advisory`** |    No     | `kanon/god-view`, `kanon/state-soup`                                          | Heuristic guidance for AI agents (`.kanon/.cache/context.md`) and reports; never blocks CI |
+
+## CLI Usage (v0.1)
+
+```bash
+# Zero-config read-only health check on any React/Astro + Tailwind v4 + shadcn repo
+kanon check --cwd apps/web
+
+# Freeze existing legacy findings so CI only blocks new drift
+kanon check --cwd apps/web --update-baseline
+
+# Generate a self-contained HTML report for team review or CI artifacts
+kanon check --cwd apps/web --html .kanon/.cache/report.html
+
+# Emit derived inventory.json and always-fresh agent context (.kanon/.cache/context.md)
+kanon scan --cwd apps/web --write
+```
 
 ## Target Repository Footprint (`.kanon/`)
 
-Kanon keeps the target repo root clean with a single directory and a strict split between committed contracts and gitignored derived artifacts:
+Kanon keeps the repository root clean with a single directory separating committed contracts from gitignored caches:
 
 ```text
 <your-repo>/
 └── .kanon/
-    ├── config.json          # [committed] surface profiles, scan targets, rule severities, asset adapter
-    ├── tokens.json          # [committed, optional] W3C DTCG semantic token source of truth
-    ├── specs/               # [committed] per-view UI specs (component mapping + explicit state matrix)
-    ├── assets.json          # [committed] generated asset manifest (reuse index, no binaries)
-    ├── presets/             # [committed] brand anchor references & generation presets
-    └── .cache/              # [gitignored] derived inventory.json, context.md, reports, verify sheets
+    ├── config.json          # [committed] scan paths, rule severities, external token allowlist
+    ├── baseline.json        # [committed] frozen legacy findings (optional)
+    ├── specs/               # [committed, v0.2] per-view state & component specs
+    ├── assets.json          # [committed, optional] asset manifest contract for @kanon/asset plugin
+    └── .cache/              # [gitignored] derived inventory.json, context.md, HTML reports
 ```
 
-## Planned CLI Surface
+## Roadmap
 
-| Command        | Purpose                                                                                                                            |
-| :------------- | :--------------------------------------------------------------------------------------------------------------------------------- |
-| `kanon init`   | Detect Tailwind v4 / shadcn setup and scaffold `.kanon/config.json`                                                                |
-| `kanon scan`   | Parse primitives and tokens via `oxc-parser` + `lightningcss` into `.kanon/.cache/inventory.json` and `context.md`                 |
-| `kanon spec`   | Scaffold and validate structured UI specs (`surface` + `reuseMap` + `stateMatrix`)                                                 |
-| `kanon check`  | Run deterministic engineering gates (shadow UI, unused primitives, token drift, repeated arbitrary values, missing state coverage) |
-| `kanon asset`  | Generate style-locked visual assets via pluggable ComfyUI (e.g. MiniMax H3 / Qwen-Image 2.1 / HunyuanImage) or Cloud adapters      |
-| `kanon verify` | Capture multi-viewport, multi-state Playwright screenshots stitched into a labeled contact sheet                                   |
+- **v0.1 (Current)**: `init`, `scan`, `check`, `--update-baseline`, terminal & self-contained HTML reports, 3-tier severity, `oxc-parser` + `lightningcss` engine.
+- **v0.2 (Planned)**: Data-driven view `spec` + multi-state Playwright Contact Sheet `verify` loop (agent drafts `reuseMap` + `stateMatrix`, human reviews, `verify` captures every declared state).
+- **Separate plugin (`@kanon/asset`)**: Style-locked local/cloud image & motion asset pipeline (ComfyUI / Cloud adapters) decoupled from core via `.kanon/assets.json`.
 
 ## High-Performance Architecture
 
-Kanon uses TypeScript (ESM, Node 22+) for orchestration and delegates CPU-heavy work to Rust/C++ native bindings:
-
 - **File discovery**: `tinyglobby` (`fdir`)
-- **JS/TS/JSX AST**: `oxc-parser`
-- **CSS / Tailwind v4**: `lightningcss`
+- **JS/TS/JSX/Astro AST**: `oxc-parser` (Rust NAPI)
+- **CSS / Tailwind v4**: `lightningcss` (Rust NAPI)
 - **Schemas**: `zod` v4
 - **Build & QA**: `pnpm`, `turbo`, `tsdown`, `oxlint`, `oxfmt`, `vitest`, `knip`, `lefthook`
-
-## Monorepo Layout
-
-```text
-packages/
-├── core/        # Zod v4 schemas, .kanon/ path contracts, shared diagnostic types
-├── scanner/     # Fast static scanning & rule evaluation engine
-└── cli/         # `kanon` CLI entrypoint
-skills/
-└── kanon/       # Standard Agent Skill (SKILL.md)
-scripts/         # Repository tooling (commit convention validator)
-```
 
 ## Local Development
 

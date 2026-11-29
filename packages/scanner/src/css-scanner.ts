@@ -1,9 +1,13 @@
 import { readFileSync } from "node:fs";
-import type { CssTokenRecord } from "@kanon/core";
+import type { CssTokenRecord, TokenReferenceRecord } from "@kanon/core";
 import { type SelectorList, transform } from "lightningcss";
 
 export interface CssScanResult {
   tokens: CssTokenRecord[];
+  /** All custom properties declared anywhere in CSS (including local component scopes). */
+  definedTokens: Set<string>;
+  /** Custom properties referenced via var(--x) without a fallback inside CSS. */
+  tokenReferences: TokenReferenceRecord[];
   customClasses: string[];
 }
 
@@ -34,6 +38,25 @@ function extractCustomPropsFromText(block: string): Map<string, string> {
   return props;
 }
 
+function stripCssComments(cssText: string): string {
+  return cssText.replace(/\/\*[\s\S]*?\*\//g, "");
+}
+
+function extractCssVarReferences(cssText: string, relPath: string): TokenReferenceRecord[] {
+  const cleaned = stripCssComments(cssText);
+  const counts = new Map<string, number>();
+  // Only flag var(--token) without a fallback value (comma) to avoid false positives on intentional fallbacks
+  for (const match of cleaned.matchAll(/\bvar\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
+    const token = match[1];
+    if (token) {
+      counts.set(token, (counts.get(token) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()]
+    .map(([token, count]) => ({ token, file: relPath, count }))
+    .toSorted((a, b) => a.token.localeCompare(b.token));
+}
+
 function extractAtThemeProps(cssText: string): Set<string> {
   const names = new Set<string>();
   const themeStartRegex = /@theme(?:\s+inline)?\s*\{/g;
@@ -54,7 +77,6 @@ function extractAtThemeProps(cssText: string): Set<string> {
     for (const propName of extractCustomPropsFromText(body).keys()) {
       names.add(propName);
     }
-    // Also capture referenced vars inside @theme (e.g. --color-primary: var(--primary))
     for (const varRef of body.matchAll(/var\((--[a-zA-Z0-9_-]+)\)/g)) {
       if (varRef[1]) {
         names.add(varRef[1]);
@@ -76,13 +98,15 @@ function selectorMatchesDark(selectors: SelectorList): boolean {
 
 /**
  * Scans a Tailwind v4 / standard CSS entry using LightningCSS (Rust NAPI) for
- * custom class definitions and CSS custom property tokens.
+ * custom class definitions, CSS custom property tokens, and var(--*) references.
  */
-export function scanCssFile(absPath: string): CssScanResult {
+export function scanCssFile(absPath: string, relPath: string): CssScanResult {
   const cssText = readFileSync(absPath, "utf8");
-  const themeMapped = extractAtThemeProps(cssText);
+  const cleanedCss = stripCssComments(cssText);
+  const themeMapped = extractAtThemeProps(cleanedCss);
 
   const tokenMap = new Map<string, CssTokenRecord>();
+  const definedTokens = new Set<string>();
   const customClasses = new Set<string>();
 
   const ensureToken = (name: string): CssTokenRecord => {
@@ -120,6 +144,7 @@ export function scanCssFile(absPath: string): CssScanResult {
             if (!propName.startsWith("--")) {
               continue;
             }
+            definedTokens.add(propName);
             const token = ensureToken(propName);
             const rawVal = decl.value.value
               .map((part) => {
@@ -170,29 +195,40 @@ export function scanCssFile(absPath: string): CssScanResult {
     },
   });
 
-  // Backfill exact raw light values from :root blocks so oklch() / --alpha() strings remain human-readable
+  // Backfill exact raw light values from :root blocks so oklch() / --alpha() strings stay human-readable
   const rootBlockRegex = /:root\s*\{([^}]+)\}/g;
-  for (const match of cssText.matchAll(rootBlockRegex)) {
+  for (const match of cleanedCss.matchAll(rootBlockRegex)) {
     const body = match[1];
     if (!body) {
       continue;
     }
     for (const [name, value] of extractCustomPropsFromText(body)) {
+      definedTokens.add(name);
       const token = ensureToken(name);
       token.lightValue = value;
     }
   }
 
-  // Ensure @theme-only tokens are represented
+  // Also capture custom property declarations inside @theme / @property / nested rules
+  for (const [name] of extractCustomPropsFromText(cleanedCss)) {
+    definedTokens.add(name);
+  }
+  for (const propMatch of cleanedCss.matchAll(/@property\s+(--[a-zA-Z0-9_-]+)/g)) {
+    if (propMatch[1]) {
+      definedTokens.add(propMatch[1]);
+    }
+  }
+
   for (const name of themeMapped) {
     ensureToken(name);
   }
 
-  // Exclude `.dark` utility toggle class from custom shadow-class tracking
   customClasses.delete("dark");
 
   return {
     tokens: [...tokenMap.values()].toSorted((a, b) => a.name.localeCompare(b.name)),
+    definedTokens,
+    tokenReferences: extractCssVarReferences(cssText, relPath),
     customClasses: [...customClasses].toSorted(),
   };
 }

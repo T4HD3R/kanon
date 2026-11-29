@@ -1,13 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { AssetManifestSchema, KANON_PATHS, KanonConfigSchema, UiSpecSchema } from "./index.js";
+import {
+  AssetManifestSchema,
+  BaselineSchema,
+  KANON_PATHS,
+  KanonConfigSchema,
+  UiSpecSchema,
+} from "./index.js";
 
 describe("@kanon/core schemas", () => {
-  it("applies defaults for minimal kanon config", () => {
+  it("applies provable-only error defaults for minimal kanon config", () => {
     const parsed = KanonConfigSchema.parse({});
     expect(parsed.version).toBe(1);
     expect(parsed.surface).toBe("workspace");
-    expect(parsed.rules.shadowUi).toBe("error");
-    expect(parsed.rules.godViewMaxLines).toBe(400);
+    expect(parsed.rules.tokenDrift).toBe("error");
+    expect(parsed.rules.undefinedToken).toBe("error");
+    expect(parsed.rules.shadowUi).toBe("warn");
+    expect(parsed.rules.unusedPrimitives).toBe("warn");
+    expect(parsed.rules.repeatedArbitraryValues).toBe("warn");
+    expect(parsed.rules.godView).toBe("advisory");
+    expect(parsed.rules.stateSoup).toBe("advisory");
+    expect(KANON_PATHS.baseline).toBe(".kanon/baseline.json");
     expect(KANON_PATHS.cacheDir).toBe(".kanon/.cache");
   });
 
@@ -53,9 +65,15 @@ describe("@kanon/core schemas", () => {
     expect(result.success).toBe(false);
   });
 
-  it("parses an empty asset manifest cleanly", () => {
+  it("parses empty asset manifests and baselines cleanly", () => {
     const manifest = AssetManifestSchema.parse({});
     expect(manifest.version).toBe(1);
     expect(manifest.assets).toEqual([]);
+
+    const baseline = BaselineSchema.parse({
+      updatedAt: "2026-11-29T00:00:00.000Z",
+    });
+    expect(baseline.version).toBe(1);
+    expect(baseline.entries).toEqual([]);
   });
 });

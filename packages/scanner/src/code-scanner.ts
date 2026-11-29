@@ -1,11 +1,13 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import type { PrimitiveRecord, ScannedFileRecord } from "@kanon/core";
+import type { PrimitiveRecord, ScannedFileRecord, TokenReferenceRecord } from "@kanon/core";
 import { parseSync, Visitor } from "oxc-parser";
 
 const RAW_INTERACTIVE_TAGS = new Set(["button", "input", "select", "textarea", "table"]);
 const ARBITRARY_TW_REGEX =
   /\b(?:[a-z0-9-]+:)*(?:text|p|px|py|pt|pb|pl|pr|m|mx|my|mt|mb|ml|mr|w|h|min-w|max-w|min-h|max-h|gap|rounded|bg|border|leading|tracking)-\[[^\]]+\]/g;
+const TW_V4_VAR_SHORTHAND_REGEX =
+  /\b(?:[a-z0-9-]+:)*(?:bg|text|border|ring|outline|fill|stroke|from|via|to|shadow|decoration|accent|caret|divide)-\((--[a-zA-Z0-9_-]+)\)/g;
 
 function normalizeRelPath(rootDir: string, absPath: string): string {
   return path.relative(rootDir, absPath).replace(/\\/g, "/");
@@ -98,21 +100,30 @@ function extractCvaVariants(
   };
 }
 
+export interface PrimitiveScanResult {
+  record: PrimitiveRecord;
+  definedInlineTokens: string[];
+}
+
 /**
  * Scans a UI primitive file (e.g. src/components/ui/button.tsx) using oxc-parser.
  */
-export function scanPrimitiveFile(rootDir: string, absPath: string): PrimitiveRecord {
+export function scanPrimitiveFile(rootDir: string, absPath: string): PrimitiveScanResult {
   const source = readFileSync(absPath, "utf8");
   const relPath = normalizeRelPath(rootDir, absPath);
   const name = path.basename(absPath, path.extname(absPath));
   const { exports, variants } = extractCvaVariants(source, absPath);
+  const definedInlineTokens = extractInlineTokenAssignments(source);
 
   return {
-    name,
-    file: relPath,
-    exports,
-    variants,
-    usageCount: 0,
+    record: {
+      name,
+      file: relPath,
+      exports,
+      variants,
+      usageCount: 0,
+    },
+    definedInlineTokens,
   };
 }
 
@@ -120,6 +131,45 @@ export interface FileScanContribution {
   record: ScannedFileRecord;
   arbitraryValues: string[];
   classTokens: string[];
+  tokenReferences: TokenReferenceRecord[];
+  definedInlineTokens: string[];
+}
+
+function extractInlineTokenAssignments(source: string): string[] {
+  const found = new Set<string>();
+  // Matches JSX style objects (`"--progress": value`) or inline style strings (`--progress: 50%`)
+  for (const match of source.matchAll(/["'](--[a-zA-Z0-9_-]+)["']\s*:/g)) {
+    if (match[1]) {
+      found.add(match[1]);
+    }
+  }
+  for (const match of source.matchAll(/style\s*=\s*["'][^"']*?(--[a-zA-Z0-9_-]+)\s*:/g)) {
+    if (match[1]) {
+      found.add(match[1]);
+    }
+  }
+  return [...found];
+}
+
+function extractSourceTokenReferences(source: string, relPath: string): TokenReferenceRecord[] {
+  const counts = new Map<string, number>();
+  // Strip line/block comments before scanning var(--x)
+  const cleaned = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+
+  for (const match of cleaned.matchAll(/\bvar\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
+    if (match[1]) {
+      counts.set(match[1], (counts.get(match[1]) ?? 0) + 1);
+    }
+  }
+  for (const match of cleaned.matchAll(TW_V4_VAR_SHORTHAND_REGEX)) {
+    if (match[1]) {
+      counts.set(match[1], (counts.get(match[1]) ?? 0) + 1);
+    }
+  }
+
+  return [...counts.entries()]
+    .map(([token, count]) => ({ token, file: relPath, count }))
+    .toSorted((a, b) => a.token.localeCompare(b.token));
 }
 
 function extractClassTokensFromMarkup(markup: string): string[] {
@@ -138,7 +188,6 @@ function extractClassTokensFromMarkup(markup: string): string[] {
 
 function extractUiImportName(specifier: string, uiDirNorm: string): string | undefined {
   const normalized = specifier.replace(/\\/g, "/");
-  // Match "@/components/ui/button", "../ui/button", "./components/ui/button.js"
   const tail = uiDirNorm.replace(/^src\//, "");
   const patterns = [
     new RegExp(`(?:^|/)${tail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/([^/.]+)`),
@@ -242,11 +291,9 @@ export function scanSourceFile(
       },
     });
     visitor.visit(parsed.program);
-    // Also collect template-literal / dynamic className tokens without false positives
     classTokens.push(...extractClassTokensFromMarkup(source));
   }
 
-  // Deduplicate class tokens extracted twice in TSX while preserving real occurrences per file
   const arbitraryValues = [...source.matchAll(ARBITRARY_TW_REGEX)].map((m) => m[0]);
 
   return {
@@ -260,5 +307,7 @@ export function scanSourceFile(
     },
     arbitraryValues,
     classTokens,
+    tokenReferences: extractSourceTokenReferences(source, relPath),
+    definedInlineTokens: extractInlineTokenAssignments(source),
   };
 }

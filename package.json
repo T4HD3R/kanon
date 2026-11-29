@@ -1,7 +1,7 @@
 {
   "name": "kanon-monorepo",
   "private": true,
-  "description": "The canonical UI engineering harness and asset pipeline for AI coding agents.",
+  "description": "Keep AI coding agents faithful to your existing design system.",
   "homepage": "https://github.com/T4HD3R/kanon",
   "license": "MIT",
   "repository": {

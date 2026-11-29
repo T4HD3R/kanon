@@ -12,6 +12,7 @@ export function renderContextMarkdown(
   const unused = inventory.primitives.filter((p) => p.usageCount === 0);
   const errorCount = diagnostics.filter((d) => d.severity === "error").length;
   const warnCount = diagnostics.filter((d) => d.severity === "warn").length;
+  const advisoryCount = diagnostics.filter((d) => d.severity === "advisory").length;
 
   const lines: string[] = [
     "# Kanon Design System Context (Auto-Generated)",
@@ -20,7 +21,7 @@ export function renderContextMarkdown(
     "",
     `- **Root**: \`${inventory.root}\``,
     `- **Scanned**: ${inventory.files.length} files, ${inventory.primitives.length} UI primitives (${used.length} used / ${unused.length} unused), ${inventory.cssTokens.length} CSS tokens (${inventory.durationMs}ms)`,
-    `- **Diagnostics**: ${errorCount} error(s), ${warnCount} warning(s)`,
+    `- **Findings**: ${errorCount} error(s), ${warnCount} warning(s), ${advisoryCount} advisory note(s)`,
     "",
     "## Installed UI Primitives",
     "",
@@ -42,8 +43,8 @@ export function renderContextMarkdown(
   }
 
   if (diagnostics.length > 0) {
-    lines.push("", "## Active Engineering Guardrails", "");
-    for (const d of diagnostics.slice(0, 20)) {
+    lines.push("", "## Active Engineering Guardrails & Agent Advisories", "");
+    for (const d of diagnostics.slice(0, 25)) {
       lines.push(`- **[${d.severity.toUpperCase()}] \`${d.ruleId}\`** (${d.file}): ${d.message}`);
     }
   }

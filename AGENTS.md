@@ -4,10 +4,12 @@ Engineering contract for AI coding agents and human contributors working on **Ka
 
 ## 1. Project Mission & Positioning
 
-Kanon is a production-grade **UI engineering harness and asset pipeline** for AI coding agents, anchored first on `React + TypeScript + Tailwind CSS v4 + shadcn/ui` (Radix UI, Base UI, and third-party shadcn registries such as `@coss`).
+**Kanon** keeps AI coding agents faithful to your existing design system, anchored first on `React + TypeScript + Tailwind CSS v4 + shadcn/ui` (Radix UI, Base UI, and third-party shadcn registries such as `@coss`).
 
-- **Complement, do not duplicate `@shadcn/lint`**: Leave single-file Tailwind class linting (`no-arbitrary-values`, `no-restyle`) to `oxlint` + `@shadcn/lint`. Kanon owns repository-level guarantees: component inventory & shadow-UI detection, token source-of-truth drift, explicit UI state-matrix contracts, multi-state visual verification, and style-locked asset generation.
-- **Zero-pollution target footprint**: All target-repo artifacts live under `.kanon/`. Committed contracts (`config.json`, `tokens.json`, `specs/*.json`, `assets.json`, `presets/`) are strictly separated from gitignored derived artifacts (`.kanon/.cache/*`). Derived docs (`.kanon/.cache/context.md`) are always generated from code and tokens—never hand-maintained.
+- **Complement, do not duplicate `@shadcn/lint`**: Leave single-file Tailwind class linting (`no-arbitrary-values`, `no-restyle`) to `oxlint` + `@shadcn/lint`. Kanon owns repository-level guarantees: component inventory, token source-of-truth drift, undefined-token detection, shadow-UI detection, baseline debt freezing, and (in v0.2) state-matrix specs + multi-state visual verification.
+- **Keep core light; asset generation stays a separate plugin**: Core Kanon must stay zero-GPU and runnable via `npx` in milliseconds. Core only maintains the `.kanon/assets.json` manifest contract; image/video generation pipelines belong in a separate `@kanon/asset` plugin.
+- **Provable-only CI errors**: Default `error` rules must be objectively provable (`kanon/token-drift`, `kanon/undefined-token`). Subjective/contextual smells default to `warn`, and heuristic complexity rules (`kanon/god-view`, `kanon/state-soup`) default to `advisory` (never blocking CI).
+- **Zero-pollution target footprint**: All target-repo artifacts live under `.kanon/`. Committed contracts (`config.json`, `baseline.json`, `specs/*.json`, `assets.json`) are strictly separated from gitignored derived artifacts (`.kanon/.cache/*`). Derived docs (`.kanon/.cache/context.md`) are always generated from code and tokens—never hand-maintained.
 
 ## 2. Locked Tech Stack Contract
 
@@ -17,7 +19,7 @@ Do not introduce redundant libraries outside this stack without explicit approva
 - **High-performance scanning core** (`packages/scanner`): `tinyglobby` (`fdir`), `oxc-parser` (Rust NAPI), `lightningcss` (Rust NAPI)
 - **Schemas & contracts** (`packages/core`): `zod` v4
 - **CLI** (`packages/cli`): `commander`, `picocolors`
-- **Assets & visual verification** (`packages/assets`, `packages/verifier`, planned): `sharp`, `playwright-core` (peer/optional), adapter-based ComfyUI / Cloud providers
+- **Future v0.2 verifier** (`packages/verifier`, planned): `sharp`, `playwright-core` (optional peer)
 
 ## 3. Scope, Simplicity & Code Quality
 
@@ -27,14 +29,14 @@ Do not introduce redundant libraries outside this stack without explicit approva
 
 ## 4. Trust Boundaries & Failure Discipline
 
-- **Validate at boundaries, trust typed internals**: Validate all external inputs (CLI flags, JSON files, scanned configs, external API payloads) at the entry boundary with Zod schemas. Keep internal functions operating on validated, strongly typed values without redundant defensive null checks at every layer.
+- **Validate at boundaries, trust typed internals**: Validate all external inputs (CLI flags, JSON files, scanned configs, baseline files) at the entry boundary with Zod schemas. Keep internal functions operating on validated, strongly typed values without redundant defensive null checks at every layer.
 - **No silent fallbacks or fake success**: Never swallow exceptions, fabricate default empty results to mask failures, or turn broken scans into passing checks. Preserve actionable diagnostic context (file path, rule ID, expected vs. actual) without leaking secrets.
-- **Security & hygiene**: Never hardcode secrets or tokens. Normalize and bound filesystem paths before writing into target repositories.
+- **Security & hygiene**: Never hardcode secrets or tokens. Escape all untrusted strings in HTML reports. Normalize and bound filesystem paths before writing into target repositories.
 
 ## 5. Evidence-Driven Verification
 
 - **Reproduce before fixing**: For bugs or false positives/negatives in scanner rules, add a minimal fixture or unit test reproducing the issue before fixing, then verify after.
-- **Distinguish verification scopes**: Clearly separate unit tests, real-repo fixture scans (e.g., read-only runs against target repos), and browser/asset runs. Partial checks do not imply full pass; cancelled or timed-out runs must never be reported as passing.
+- **Distinguish verification scopes**: Clearly separate unit tests, real-repo read-only scans, and browser runs. Partial checks do not imply full pass; cancelled or timed-out runs must never be reported as passing.
 - **Mandatory gate before completion**: Run `pnpm check` (`oxlint`, `oxfmt --check`, `typecheck`, `vitest`, `knip`) and `pnpm build`. Re-run affected checks after every edit.
 
 ## 6. Git, Commit & PR Hygiene

@@ -1,8 +1,21 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { type Diagnostic, KANON_PATHS, type KanonConfig, KanonConfigSchema } from "@kanon/core";
-import { scanRepository } from "@kanon/scanner";
+import {
+  type Baseline,
+  BaselineSchema,
+  type Diagnostic,
+  KANON_PATHS,
+  type KanonConfig,
+  KanonConfigSchema,
+} from "@kanon/core";
+import {
+  applyBaseline,
+  type BaselineDiff,
+  createBaseline,
+  renderHtmlReport,
+  scanRepository,
+} from "@kanon/scanner";
 import { Command } from "commander";
 import pc from "picocolors";
 
@@ -16,7 +29,6 @@ function loadConfig(cwd: string): KanonConfig {
     return KanonConfigSchema.parse(raw);
   }
 
-  // Zero-config auto-detection for existing React/Astro + Tailwind v4 + shadcn repos
   const cssCandidates = [
     "src/styles/global.css",
     "src/app/globals.css",
@@ -28,6 +40,15 @@ function loadConfig(cwd: string): KanonConfig {
   return KanonConfigSchema.parse(detectedCss ? { cssEntry: detectedCss } : {});
 }
 
+function loadBaseline(cwd: string): Baseline | undefined {
+  const baselinePath = path.resolve(cwd, KANON_PATHS.baseline);
+  if (!existsSync(baselinePath)) {
+    return undefined;
+  }
+  const raw = JSON.parse(readFileSync(baselinePath, "utf8")) as unknown;
+  return BaselineSchema.parse(raw);
+}
+
 function formatDiagnostics(diagnostics: readonly Diagnostic[]): void {
   const grouped = new Map<string, Diagnostic[]>();
   for (const d of diagnostics) {
@@ -37,8 +58,9 @@ function formatDiagnostics(diagnostics: readonly Diagnostic[]): void {
   }
 
   for (const [ruleId, items] of grouped) {
-    const hasError = items.some((i) => i.severity === "error");
-    const badge = hasError ? pc.red("ERROR") : pc.yellow("WARN");
+    const sev = items[0]?.severity ?? "warn";
+    const badge =
+      sev === "error" ? pc.red("ERROR") : sev === "warn" ? pc.yellow("WARN") : pc.blue("ADVISORY");
     console.log(`\n${badge} ${pc.bold(ruleId)} ${pc.dim(`(${items.length})`)}`);
     for (const item of items) {
       console.log(`  ${pc.cyan(item.file)} — ${item.message}`);
@@ -54,7 +76,7 @@ export function createProgram(): Command {
 
   program
     .name("kanon")
-    .description("The canonical UI engineering harness and asset pipeline for AI coding agents.")
+    .description("Keep AI coding agents faithful to your existing design system.")
     .version(CLI_VERSION);
 
   program
@@ -112,12 +134,13 @@ export function createProgram(): Command {
       const unusedCount = inventory.primitives.length - usedCount;
       const errCount = diagnostics.filter((d) => d.severity === "error").length;
       const warnCount = diagnostics.filter((d) => d.severity === "warn").length;
+      const advCount = diagnostics.filter((d) => d.severity === "advisory").length;
 
       console.log(
         `${pc.bold("kanon scan")} ${pc.dim(`(${inventory.durationMs}ms)`)} — ${inventory.files.length} files, ${inventory.primitives.length} primitives (${pc.green(`${usedCount} used`)} / ${pc.yellow(`${unusedCount} unused`)}), ${inventory.cssTokens.length} CSS tokens`,
       );
       console.log(
-        `  Findings: ${pc.red(`${errCount} error(s)`)}, ${pc.yellow(`${warnCount} warning(s)`)}`,
+        `  Findings: ${pc.red(`${errCount} error(s)`)}, ${pc.yellow(`${warnCount} warning(s)`)}, ${pc.blue(`${advCount} advisory`)}`,
       );
       if (options.write) {
         console.log(
@@ -134,49 +157,113 @@ export function createProgram(): Command {
 
   program
     .command("check")
-    .description("Run deterministic Kanon UI engineering gates (read-only)")
+    .description("Run deterministic design-system gates (read-only unless updating baseline/HTML)")
     .option("--cwd <dir>", "Target frontend directory", ".")
+    .option("--update-baseline", "Freeze current findings into .kanon/baseline.json", false)
+    .option("--no-baseline", "Ignore .kanon/baseline.json and report all findings")
+    .option("--html <path>", "Write a self-contained HTML report to the given path")
     .option("--json", "Output structured diagnostics JSON", false)
-    .action(async (options: { cwd: string; json: boolean }) => {
-      const absCwd = path.resolve(options.cwd);
-      const config = loadConfig(absCwd);
-      const { inventory, diagnostics } = await scanRepository(absCwd, config);
+    .action(
+      async (options: {
+        cwd: string;
+        updateBaseline: boolean;
+        baseline: boolean;
+        html?: string;
+        json: boolean;
+      }) => {
+        const absCwd = path.resolve(options.cwd);
+        const config = loadConfig(absCwd);
+        const { inventory, diagnostics } = await scanRepository(absCwd, config);
 
-      const errCount = diagnostics.filter((d) => d.severity === "error").length;
-      const warnCount = diagnostics.filter((d) => d.severity === "warn").length;
-
-      if (options.json) {
-        console.log(
-          JSON.stringify(
-            {
-              root: inventory.root,
-              durationMs: inventory.durationMs,
-              errors: errCount,
-              warnings: warnCount,
-              diagnostics,
-            },
-            null,
-            2,
-          ),
-        );
-      } else {
-        console.log(
-          `${pc.bold("kanon check")} ${pc.dim(`(${inventory.durationMs}ms)`)} — ${inventory.files.length} files scanned`,
-        );
-        if (diagnostics.length === 0) {
-          console.log(pc.green("✓ All Kanon engineering gates passed."));
-        } else {
-          formatDiagnostics(diagnostics);
+        if (options.updateBaseline) {
+          const baselinePath = path.resolve(absCwd, KANON_PATHS.baseline);
+          mkdirSync(path.dirname(baselinePath), { recursive: true });
+          const nextBaseline = createBaseline(diagnostics);
+          writeFileSync(baselinePath, `${JSON.stringify(nextBaseline, null, 2)}\n`, "utf8");
           console.log(
-            `\nSummary: ${pc.red(`${errCount} error(s)`)}, ${pc.yellow(`${warnCount} warning(s)`)}`,
+            `${pc.green("✓")} Frozen ${nextBaseline.entries.length} finding(s) into ${KANON_PATHS.baseline}`,
           );
+          return;
         }
-      }
 
-      if (errCount > 0) {
-        process.exitCode = 1;
-      }
-    });
+        let baselineDiff: BaselineDiff | undefined;
+        let activeDiagnostics = diagnostics;
+        if (options.baseline) {
+          const baseline = loadBaseline(absCwd);
+          if (baseline) {
+            baselineDiff = applyBaseline(diagnostics, baseline);
+            activeDiagnostics = baselineDiff.active;
+          }
+        }
+
+        if (options.html) {
+          const htmlOut = path.resolve(options.html);
+          mkdirSync(path.dirname(htmlOut), { recursive: true });
+          const html = renderHtmlReport({
+            inventory,
+            diagnostics,
+            ...(baselineDiff ? { baselineDiff } : {}),
+          });
+          writeFileSync(htmlOut, html, "utf8");
+        }
+
+        const errCount = activeDiagnostics.filter((d) => d.severity === "error").length;
+        const warnCount = activeDiagnostics.filter((d) => d.severity === "warn").length;
+        const advCount = activeDiagnostics.filter((d) => d.severity === "advisory").length;
+
+        if (options.json) {
+          console.log(
+            JSON.stringify(
+              {
+                root: inventory.root,
+                durationMs: inventory.durationMs,
+                errors: errCount,
+                warnings: warnCount,
+                advisories: advCount,
+                ...(baselineDiff
+                  ? {
+                      baselined: baselineDiff.baselined.length,
+                      resolved: baselineDiff.resolved.length,
+                    }
+                  : {}),
+                diagnostics: activeDiagnostics,
+              },
+              null,
+              2,
+            ),
+          );
+        } else {
+          const usedPrims = inventory.primitives.filter((p) => p.usageCount > 0).length;
+          console.log(
+            `${pc.bold("kanon check")} ${pc.dim(`(${inventory.durationMs}ms)`)} — ${inventory.files.length} files · ${usedPrims}/${inventory.primitives.length} primitives used · ${inventory.cssTokens.length} CSS tokens`,
+          );
+          if (baselineDiff) {
+            console.log(
+              pc.dim(
+                `  Baseline active: ${baselineDiff.baselined.length} frozen, ${baselineDiff.resolved.length} resolved`,
+              ),
+            );
+          }
+
+          if (activeDiagnostics.length === 0) {
+            console.log(pc.green("✓ No active Kanon findings."));
+          } else {
+            formatDiagnostics(activeDiagnostics);
+            console.log(
+              `\nSummary: ${pc.red(`${errCount} error(s)`)}, ${pc.yellow(`${warnCount} warning(s)`)}, ${pc.blue(`${advCount} advisory`)}`,
+            );
+          }
+
+          if (options.html) {
+            console.log(pc.dim(`  HTML report written to ${path.resolve(options.html)}`));
+          }
+        }
+
+        if (errCount > 0) {
+          process.exitCode = 1;
+        }
+      },
+    );
 
   return program;
 }

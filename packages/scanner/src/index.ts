@@ -7,6 +7,7 @@ import type {
   Diagnostic,
   Inventory,
   KanonConfig,
+  TokenReferenceRecord,
 } from "@kanon/core";
 import { glob } from "tinyglobby";
 import { evaluateRules, matchShadowPrimitive } from "./check.js";
@@ -15,8 +16,10 @@ import { renderContextMarkdown } from "./context-renderer.js";
 import { scanCssFile } from "./css-scanner.js";
 import { scanDesignDoc } from "./doc-scanner.js";
 
+export { applyBaseline, type BaselineDiff, createBaseline } from "./baseline.js";
 export { evaluateRules } from "./check.js";
 export { renderContextMarkdown } from "./context-renderer.js";
+export { type HtmlReportInput, renderHtmlReport } from "./html-reporter.js";
 
 export interface ScanResult {
   inventory: Inventory;
@@ -33,10 +36,20 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
   const rootDir = path.resolve(cwd, config.root);
   const uiDirNorm = config.uiDir.replace(/\\/g, "/").replace(/\/$/, "");
 
-  // 1. Scan CSS entry tokens & custom classes via LightningCSS
+  // 1. Scan CSS entry tokens, custom classes, and var(--*) references via LightningCSS
   const cssAbsPath = path.resolve(rootDir, config.cssEntry);
   const hasCss = existsSync(cssAbsPath);
-  const cssResult = hasCss ? scanCssFile(cssAbsPath) : { tokens: [], customClasses: [] };
+  const cssResult = hasCss
+    ? scanCssFile(cssAbsPath, config.cssEntry)
+    : {
+        tokens: [],
+        definedTokens: new Set<string>(),
+        tokenReferences: [],
+        customClasses: [],
+      };
+
+  const definedTokens = new Set<string>(cssResult.definedTokens);
+  const tokenReferences: TokenReferenceRecord[] = [...cssResult.tokenReferences];
 
   // 2. Scan DESIGN.md (if present) for doc-to-code token drift checks
   const docAbsPath = path.resolve(rootDir, config.designDoc);
@@ -50,9 +63,15 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
     ignore: ["**/*.test.*", "**/*.spec.*", "**/*.stories.*"],
   });
 
-  const primitives = primitivePaths
+  const primitiveResults = primitivePaths
     .toSorted()
     .map((absPath) => scanPrimitiveFile(rootDir, absPath));
+  const primitives = primitiveResults.map((r) => r.record);
+  for (const r of primitiveResults) {
+    for (const tok of r.definedInlineTokens) {
+      definedTokens.add(tok);
+    }
+  }
   const primitiveByName = new Map(primitives.map((p) => [p.name, p]));
   const knownPrimitiveNames = new Set(primitiveByName.keys());
 
@@ -72,6 +91,11 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
     const contribution = scanSourceFile(rootDir, absPath, uiDirNorm, knownPrimitiveNames);
     files.push(contribution.record);
 
+    for (const tok of contribution.definedInlineTokens) {
+      definedTokens.add(tok);
+    }
+    tokenReferences.push(...contribution.tokenReferences);
+
     for (const primName of contribution.record.uiImports) {
       const target = primitiveByName.get(primName);
       if (target) {
@@ -86,7 +110,6 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
       arbitraryCounts.set(arb, entry);
     }
 
-    // Deduplicate identical token extraction within a single file pass vs counting real occurrences
     const fileClassOccurrences = new Map<string, number>();
     for (const tok of contribution.classTokens) {
       if (customClassSet.has(tok)) {
@@ -94,7 +117,6 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
       }
     }
     for (const [cls, count] of fileClassOccurrences) {
-      // TSX extracts via both JSX AST and markup regex; halve only for non-Astro files if duplicated
       const normalizedCount = absPath.endsWith(".astro") ? count : Math.ceil(count / 2);
       customClassCounts.set(cls, (customClassCounts.get(cls) ?? 0) + normalizedCount);
     }
@@ -133,12 +155,13 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
     primitives,
     cssTokens: cssResult.tokens,
     docTokens,
+    tokenReferences,
     customCssClasses,
     arbitraryValues,
     files,
   };
 
-  const diagnostics = evaluateRules(inventory, config);
+  const diagnostics = evaluateRules(inventory, config, { definedTokens });
   const contextMarkdown = renderContextMarkdown(inventory, diagnostics);
 
   return { inventory, diagnostics, contextMarkdown };

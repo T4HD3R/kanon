@@ -1,6 +1,6 @@
 ---
 name: kanon
-description: Production UI engineering workflow for AI coding agents. Enforces repo-aware component reuse, semantic token fidelity, explicit UI state matrices, deterministic checks, and style-locked asset generation via the Kanon CLI.
+description: Keep AI coding agents faithful to an existing design system. Enforces repo-aware primitive reuse, semantic token fidelity, baseline-safe deterministic checks, and structured UI specs via the Kanon CLI.
 ---
 
 # Kanon Workflow
@@ -9,12 +9,12 @@ Use this skill whenever creating or modifying production UI in a repository mana
 
 ## Mandatory Gate Order
 
-1. **Sync inventory first**: Run `kanon scan` (or read `.kanon/.cache/context.md`) before designing or writing any UI code. Never guess available primitives or tokens.
-2. **Write a UI spec before JSX**: Create or update `.kanon/specs/<feature>.json` defining:
-   - `surface` (`marketing | workspace | admin | mobile`)
-   - `reuseMap` (map each region to existing primitives first; justify any new primitive)
-   - `stateMatrix` (explicit `loading`, `empty`, `error`, and `ready` handling using shared state primitives)
-3. **Generate style-locked assets via CLI (when needed)**: Check `.kanon/assets.json` for reusable assets before calling `kanon asset gen --preset <name>`. Never invent ad-hoc art styles or raw external stock URLs.
-4. **Implement within guardrails**: Reuse mapped components and semantic tokens only. When visual references conflict with design tokens, follow repository tokens.
-5. **Pass deterministic gates**: Run `kanon check` (plus project `oxlint` / `@shadcn/lint` and typecheck) and resolve all errors.
-6. **Verify across states**: Run `kanon verify` to inspect desktop/mobile views across `ready`, `loading`, `empty`, `error`, and overflow states before marking work done.
+1. **Sync inventory first**: Run `kanon scan --write` and read `.kanon/.cache/context.md` before designing or editing UI code. Never guess installed primitives, variants, or semantic CSS tokens.
+2. **Reuse governed primitives and semantic tokens**:
+   - Map every interactive region to installed primitives from `uiDir` before writing custom markup or CSS classes.
+   - Reference only defined CSS tokens; when a visual reference conflicts with repository tokens, follow repository tokens.
+   - Pay attention to `advisory` notes in `context.md` (oversized views, scattered `useState` hooks) and split or model explicit view states (`idle | loading | empty | error | ready`) proactively.
+3. **Pass deterministic gates before finishing**:
+   - Run `kanon check` (respecting `.kanon/baseline.json` in legacy repos) alongside project `oxlint` / `@shadcn/lint` and typecheck.
+   - Resolve all `error` findings (`kanon/token-drift`, `kanon/undefined-token`) and avoid introducing new `warn` regressions (`kanon/shadow-ui`, `kanon/repeated-arbitrary-value`).
+4. **Never hand-edit derived files**: `.kanon/.cache/*` is auto-generated; update source CSS/components and re-run `kanon scan --write`.
