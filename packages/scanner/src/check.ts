@@ -77,6 +77,14 @@ function isKnownExternalToken(token: string, userAllowlist: readonly string[]): 
 export interface EvaluateOptions {
   /** Superset of tokens declared in CSS and inline assignments across the repository. */
   definedTokens: ReadonlySet<string>;
+  /** Line range of managed `<!-- kanon:tokens:start/end -->` block in config.designDoc, if present. */
+  managedDocBlockRange?: { startLine: number; endLine: number };
+  /** Custom CSS classes explicitly suppressed via inline `kanon-ignore kanon/shadow-ui`. */
+  ignoredShadowClasses?: ReadonlySet<string>;
+  /** Files explicitly suppressed for `kanon/god-view` at line 1. */
+  ignoredGodViewFiles?: ReadonlySet<string>;
+  /** Files explicitly suppressed for `kanon/state-soup` at first useState line. */
+  ignoredStateSoupFiles?: ReadonlySet<string>;
 }
 
 /**
@@ -102,21 +110,27 @@ export function evaluateRules(
     const cssTokenByName = new Map(inventory.cssTokens.map((t) => [t.name, t]));
     const missingNames: string[] = [];
     const driftedNames: string[] = [];
-    const driftLocations: SourceLocation[] = [];
+    const driftEntries: Array<{ name: string; location: SourceLocation }> = [];
     const docFile = inventory.docTokens[0]?.file ?? config.designDoc;
 
     for (const docToken of inventory.docTokens) {
       const cssToken = cssTokenByName.get(docToken.name);
       if (!cssToken) {
         missingNames.push(docToken.name);
-        driftLocations.push({ file: docToken.file, line: docToken.line });
+        driftEntries.push({
+          name: docToken.name,
+          location: { file: docToken.file, line: docToken.line },
+        });
       } else if (
         docToken.lightValue &&
         cssToken.lightValue &&
         docToken.lightValue !== cssToken.lightValue
       ) {
         driftedNames.push(docToken.name);
-        driftLocations.push({ file: docToken.file, line: docToken.line });
+        driftEntries.push({
+          name: docToken.name,
+          location: { file: docToken.file, line: docToken.line },
+        });
       }
     }
 
@@ -132,20 +146,45 @@ export function evaluateRules(
         parts.push(`${driftedNames.length} value drift(s) (${preview}${suffix})`);
       }
 
+      // Keep `items` and `locations` strictly 1-to-1 aligned so watermark baseline regression points to exact new lines
+      const allDriftedItems = driftEntries.map((entry) => entry.name);
+      const driftLocations = driftEntries.map((entry) => entry.location);
+      const blockRange = options?.managedDocBlockRange;
+      const missingSet = new Set(missingNames);
+      const allMissingInsideManagedBlock =
+        blockRange !== undefined &&
+        driftEntries.every(
+          (entry) =>
+            !missingSet.has(entry.name) ||
+            (entry.location.line > blockRange.startLine &&
+              entry.location.line < blockRange.endLine),
+        );
+      const canAutoFixCompletely = allMissingInsideManagedBlock || missingNames.length === 0;
+      const cssLabel = inventory.cssEntry ?? config.cssEntry;
+
       diagnostics.push({
         ruleId: "kanon/token-drift",
         severity: config.rules.tokenDrift,
         file: docFile,
         line: driftLocations[0]?.line ?? 1,
         fingerprint: `kanon/token-drift::${docFile}`,
-        message: `${totalDrifted} token(s) in ${docFile} are out of sync with ${inventory.cssEntry ?? config.cssEntry}: ${parts.join("; ")}.`,
+        message: `${totalDrifted} token(s) in ${docFile} are out of sync with ${cssLabel}: ${parts.join("; ")}.`,
+        items: allDriftedItems,
         locations: driftLocations,
-        fix: {
-          kind: "command",
-          command: "kanon scan --write",
-          summary: `Run "kanon scan --write" to emit derived .kanon/.cache/context.md or sync ${docFile} against ${inventory.cssEntry ?? config.cssEntry}.`,
-        },
-        suggestion: `Run "kanon scan --write" instead of hand-editing token tables in ${docFile}.`,
+        fix: canAutoFixCompletely
+          ? {
+              kind: "command",
+              command: "kanon sync",
+              summary: `Run "kanon sync" to synchronize ${docFile} against ${cssLabel} and refresh .kanon/.cache/context.md.`,
+            }
+          : {
+              kind: "refactor",
+              command: "kanon sync",
+              summary: `Run "kanon sync" to update drifted values, then remove or rename missing token(s) (${missingNames.slice(0, 4).join(", ")}) in ${docFile} or wrap the table in <!-- kanon:tokens:start/end --> markers.`,
+            },
+        suggestion: canAutoFixCompletely
+          ? `Run "kanon sync" to update ${docFile} directly from ${cssLabel}.`
+          : `Run "kanon sync" for value drifts and remove/rename missing token row(s) in ${docFile}.`,
       });
     }
   }
@@ -203,7 +242,11 @@ export function evaluateRules(
   // 4. [warn] Shadow UI (custom CSS classes or raw interactive tags bypassing installed primitives)
   if (config.rules.shadowUi !== "off") {
     for (const cls of inventory.customCssClasses) {
-      if (!cls.matchedPrimitive || cls.usageCount < 3) {
+      if (
+        !cls.matchedPrimitive ||
+        cls.usageCount < 3 ||
+        options?.ignoredShadowClasses?.has(cls.className)
+      ) {
         continue;
       }
       const primRecord = inventory.primitives.find((p) => p.name === cls.matchedPrimitive);
@@ -283,7 +326,11 @@ export function evaluateRules(
   if (config.rules.godView !== "off") {
     const uiFileExt = /\.(?:tsx|jsx|astro|vue|svelte)$/;
     for (const file of inventory.files) {
-      if (uiFileExt.test(file.file) && file.lines > config.rules.godViewMaxLines) {
+      if (
+        uiFileExt.test(file.file) &&
+        file.lines > config.rules.godViewMaxLines &&
+        !options?.ignoredGodViewFiles?.has(file.file)
+      ) {
         diagnostics.push({
           ruleId: "kanon/god-view",
           severity: config.rules.godView,
@@ -305,7 +352,10 @@ export function evaluateRules(
   // 7. [advisory] State soup (scattered useState hooks without explicit state modeling)
   if (config.rules.stateSoup !== "off") {
     for (const file of inventory.files) {
-      if (file.useStateCount >= config.rules.maxUseStatePerComponent) {
+      if (
+        file.useStateCount >= config.rules.maxUseStatePerComponent &&
+        !options?.ignoredStateSoupFiles?.has(file.file)
+      ) {
         diagnostics.push({
           ruleId: "kanon/state-soup",
           severity: config.rules.stateSoup,

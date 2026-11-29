@@ -41,6 +41,7 @@ Do not introduce redundant libraries outside this stack without explicit approva
 
 ## 6. Git, Commit & PR Hygiene
 
+- **Standard delivery workflow**: Develop on a new dedicated branch (e.g. `feat/...`, `fix/...`), commit changes in logical batches, perform a code review before publishing, open a GitHub PR, verify all CI checks pass, and merge into `main`.
 - **Reversible local edits directly; confirm destructive or external actions**: Never push, open PRs, publish packages, or delete/overwrite unrelated files without explicit maintainer confirmation.
 - **English-only Conventional Commits** (enforced locally via `lefthook` and remotely in GitHub Actions):
   - Format: `<type>(<optional-scope>): <lowercase english description>`

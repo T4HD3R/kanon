@@ -54,13 +54,45 @@ export const DiagnosticFixSchema = z.object({
 });
 export type DiagnosticFix = z.infer<typeof DiagnosticFixSchema>;
 
+export const ComponentsJsonSchema = z
+  .object({
+    tailwind: z
+      .object({
+        css: z.string().optional(),
+      })
+      .optional(),
+    aliases: z
+      .object({
+        ui: z.string().optional(),
+        components: z.string().optional(),
+      })
+      .optional(),
+  })
+  .loose();
+
+export const TsconfigJsonSchema = z
+  .object({
+    extends: z.union([z.string(), z.array(z.string())]).optional(),
+    compilerOptions: z
+      .object({
+        baseUrl: z.string().optional(),
+        paths: z.record(z.string(), z.array(z.string())).optional(),
+      })
+      .optional(),
+  })
+  .loose();
+
 export const KanonConfigSchema = z.object({
   $schema: z.string().optional(),
   version: z.literal(1).default(1),
   surface: SurfaceProfileSchema.default("workspace"),
   root: z.string().default("."),
   uiDir: z.string().default("src/components/ui"),
+  /** Additional import aliases pointing to uiDir (e.g. "@/components/ui", "@acme/ui"). */
+  uiImportAliases: z.array(z.string()).default([]),
   cssEntry: z.string().default("src/styles/global.css"),
+  /** Additional CSS entry files when tokens are split across unlinked stylesheets. */
+  cssEntries: z.array(z.string()).default([]),
   designDoc: z.string().default("DESIGN.md"),
   include: z.array(z.string()).default(["src/**/*.{ts,tsx,js,jsx,astro}"]),
   exclude: z
@@ -163,6 +195,7 @@ export type PrimitiveRecord = z.infer<typeof PrimitiveRecordSchema>;
 
 export const CssTokenRecordSchema = z.object({
   name: z.string().min(1),
+  file: z.string().min(1).optional(),
   line: z.number().int().positive(),
   lightValue: z.string().optional(),
   darkValue: z.string().optional(),
@@ -223,6 +256,7 @@ export const InventorySchema = z.object({
   root: z.string().min(1),
   durationMs: z.number().nonnegative(),
   cssEntry: z.string().optional(),
+  cssFiles: z.array(z.string()).optional(),
   designDoc: z.string().optional(),
   primitives: z.array(PrimitiveRecordSchema),
   cssTokens: z.array(CssTokenRecordSchema),
@@ -242,6 +276,8 @@ export const DiagnosticSchema = z.object({
   /** Stable identifier used for baseline freezing across line-number shifts. */
   fingerprint: z.string().min(1),
   message: z.string().min(1),
+  /** Structured sub-items for merged diagnostics (e.g. drifted token names) so baselines detect newly added items. */
+  items: z.array(z.string()).optional(),
   /** Full list of affected locations (e.g. all occurrences for repeated arbitrary values or merged drift). */
   locations: z.array(SourceLocationSchema).optional(),
   /** Machine-actionable remediation guidance for AI coding agents. */
@@ -255,6 +291,10 @@ export const BaselineEntrySchema = z.object({
   ruleId: z.string().min(1),
   file: z.string().min(1),
   severity: DiagnosticSeveritySchema,
+  /** High-water occurrence count for count-based rules; exceeding it flags a new regression. */
+  count: z.number().int().positive().optional(),
+  /** Exact frozen sub-items for merged rules (e.g. token-drift); any unlisted item flags a new regression. */
+  items: z.array(z.string()).optional(),
 });
 export type BaselineEntry = z.infer<typeof BaselineEntrySchema>;
 
