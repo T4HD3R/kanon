@@ -28,17 +28,39 @@ jobs:
       - name: Run Kanon check (SARIF)
         id: kanon
         continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          # Set KANON_CWD to a subdirectory (e.g. "apps/web") in monorepos,
+          # and pass matching `checkout_path` to upload-sarif below.
+          KANON_CWD: "."
         run: |
-          # For monorepos, pass `--cwd apps/web`.
-          # To scope PR checks to changed files only, append `--changed origin/${{ github.base_ref }}`.
-          npx --yes kanon@latest check --sarif > kanon.sarif
+          args=(check --cwd "$KANON_CWD" --sarif)
+          # Optional: uncomment to scope PR checks strictly to changed files:
+          # if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+          #   args+=(--changed "origin/$BASE_REF")
+          # fi
+
+          set +e
+          npx --yes kanon@latest "${args[@]}" > kanon.sarif
+          status=$?
+          set -e
+
+          if [ -s kanon.sarif ]; then
+            echo "has_sarif=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_sarif=false" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
 
       - name: Upload SARIF to GitHub Code Scanning
-        if: always() && hashFiles('kanon.sarif') != ''
+        if: always() && steps.kanon.outputs.has_sarif == 'true'
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: kanon.sarif
           category: kanon
+          # In monorepos where KANON_CWD is e.g. "apps/web", set:
+          # checkout_path: apps/web
 
       - name: Fail job on provable Kanon errors
         if: steps.kanon.outcome == 'failure'

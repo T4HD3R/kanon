@@ -74,10 +74,12 @@ try {
   }
 
   const distDir = path.join(extractDir, "package", "dist");
-  const distJsFiles = readdirSync(distDir)
-    .filter((f) => f.endsWith(".js") || f.endsWith(".mjs"))
+  const distArtifacts = readdirSync(distDir)
+    .filter(
+      (f) => f.endsWith(".js") || f.endsWith(".mjs") || f.endsWith(".d.ts") || f.endsWith(".d.mts"),
+    )
     .map((f) => path.join(distDir, f));
-  const distSource = distJsFiles.map((f) => readFileSync(f, "utf8")).join("\n");
+  const distSource = distArtifacts.map((f) => readFileSync(f, "utf8")).join("\n");
   if (
     distSource.includes('"@kanon/core"') ||
     distSource.includes("'@kanon/core'") ||

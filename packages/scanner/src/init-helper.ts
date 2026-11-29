@@ -1,4 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
 export const KANON_AGENTS_START = "<!-- kanon:agents:start -->";
@@ -65,7 +72,11 @@ export function detectProjectTooling(rootDir: string): ProjectToolingInfo {
   if (!hasShadcnLint && oxlintConfigPath) {
     try {
       const rawCfg = readFileSync(oxlintConfigPath, "utf8");
-      if (rawCfg.includes("@shadcn/lint") || rawCfg.includes("shadcn")) {
+      if (
+        rawCfg.includes("@shadcn/lint") ||
+        rawCfg.includes("eslint-plugin-shadcn") ||
+        rawCfg.includes("shadcn-lint")
+      ) {
         hasShadcnLint = true;
       }
     } catch {
@@ -87,13 +98,41 @@ export function detectProjectTooling(rootDir: string): ProjectToolingInfo {
   };
 }
 
+/**
+ * Resolves a path by canonicalizing its deepest existing ancestor via `realpathSync.native`
+ * so symlink escapes cannot bypass boundary containment.
+ */
+function resolveRealPath(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  const missingSegments: string[] = [];
+  let cursor = abs;
+
+  while (!existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return abs;
+    }
+    missingSegments.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+
+  let realAncestor: string;
+  try {
+    realAncestor = realpathSync.native(cursor);
+  } catch {
+    realAncestor = cursor;
+  }
+
+  return missingSegments.length > 0 ? path.join(realAncestor, ...missingSegments) : realAncestor;
+}
+
 function assertWithinBoundary(boundaryRoot: string, targetAbsPath: string): void {
-  const normRoot = path.resolve(boundaryRoot);
-  const normTarget = path.resolve(targetAbsPath);
-  const rel = path.relative(normRoot, normTarget);
-  if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
+  const realRoot = resolveRealPath(boundaryRoot);
+  const realTarget = resolveRealPath(targetAbsPath);
+  const rel = path.relative(realRoot, realTarget);
+  if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new Error(
-      `Refusing to write AGENTS.md outside repository boundary: "${targetAbsPath}" is outside "${normRoot}".`,
+      `Refusing to write AGENTS.md outside repository boundary: "${targetAbsPath}" is outside "${realRoot}".`,
     );
   }
 }
@@ -108,6 +147,83 @@ export function renderAgentsGuardrailBlock(): string {
     "4. Run `npx kanon check --changed --json` before finishing and follow structured `fix` hints (or `npx kanon sync` for `kanon/token-drift`).",
     KANON_AGENTS_END,
   ].join("\n");
+}
+
+interface ManagedMarkerSpan {
+  startOffset: number;
+  endOffset: number;
+}
+
+/**
+ * Finds the single valid top-level `<!-- kanon:agents:start/end -->` pair outside Markdown
+ * fenced code blocks. Throws on malformed/unclosed/duplicate markers to prevent data loss.
+ */
+function findManagedAgentsMarkerSpan(
+  content: string,
+  filePath: string,
+): ManagedMarkerSpan | undefined {
+  const lineRegex = /[^\r\n]*(?:\r?\n|$)/g;
+  let activeFence: { char: "`" | "~"; len: number } | undefined;
+  const starts: Array<{ startOffset: number; line: number }> = [];
+  const ends: Array<{ endOffset: number; line: number }> = [];
+
+  let lineNumber = 0;
+  let match: RegExpExecArray | null;
+  while ((match = lineRegex.exec(content)) !== null) {
+    const rawLine = match[0];
+    if (rawLine.length === 0) {
+      break;
+    }
+    lineNumber += 1;
+    const lineText = rawLine.replace(/\r?\n$/, "");
+    const trimmed = lineText.trim();
+
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1] ?? "";
+      const char = marker[0] as "`" | "~";
+      if (!activeFence) {
+        activeFence = { char, len: marker.length };
+      } else if (
+        activeFence.char === char &&
+        marker.length >= activeFence.len &&
+        trimmed.slice(marker.length).trim() === ""
+      ) {
+        activeFence = undefined;
+      }
+      continue;
+    }
+
+    if (activeFence) {
+      continue;
+    }
+
+    if (/^<!--\s*kanon:agents:start\s*-->$/.test(trimmed)) {
+      starts.push({ startOffset: match.index, line: lineNumber });
+    } else if (/^<!--\s*kanon:agents:end\s*-->$/.test(trimmed)) {
+      ends.push({ endOffset: match.index + lineText.length, line: lineNumber });
+    }
+  }
+
+  if (starts.length === 0 && ends.length === 0) {
+    return undefined;
+  }
+
+  if (starts.length !== 1 || ends.length !== 1) {
+    throw new Error(
+      `Malformed Kanon markers in "${filePath}": found ${starts.length} start marker(s) and ${ends.length} end marker(s) outside code fences. Fix the markers manually before running kanon init --agents.`,
+    );
+  }
+
+  const start = starts[0];
+  const end = ends[0];
+  if (!start || !end || end.line <= start.line) {
+    throw new Error(
+      `Malformed Kanon markers in "${filePath}": end marker appears before or on the same line as start marker.`,
+    );
+  }
+
+  return { startOffset: start.startOffset, endOffset: end.endOffset };
 }
 
 /**
@@ -134,21 +250,15 @@ export function syncAgentsDoc(
   const eol = content.includes("\r\n") ? "\r\n" : "\n";
   const blockWithEol = block.replace(/\n/g, eol);
 
-  const startMatch = /^[ \t]*<!--\s*kanon:agents:start\s*-->[ \t]*$/m.exec(content);
-  if (startMatch && startMatch.index !== undefined) {
-    const afterStart = startMatch.index + startMatch[0].length;
-    const rest = content.slice(afterStart);
-    const endMatch = /^[ \t]*<!--\s*kanon:agents:end\s*-->[ \t]*$/m.exec(rest);
-    if (endMatch && endMatch.index !== undefined) {
-      const endOffset = afterStart + endMatch.index + endMatch[0].length;
-      const nextContent =
-        content.slice(0, startMatch.index) + blockWithEol + content.slice(endOffset);
-      if (nextContent === content) {
-        return { mode: "unchanged", updated: false, filePath: agentsAbsPath };
-      }
-      writeFileSync(agentsAbsPath, nextContent, "utf8");
-      return { mode: "updated", updated: true, filePath: agentsAbsPath };
+  const span = findManagedAgentsMarkerSpan(content, agentsAbsPath);
+  if (span) {
+    const nextContent =
+      content.slice(0, span.startOffset) + blockWithEol + content.slice(span.endOffset);
+    if (nextContent === content) {
+      return { mode: "unchanged", updated: false, filePath: agentsAbsPath };
     }
+    writeFileSync(agentsAbsPath, nextContent, "utf8");
+    return { mode: "updated", updated: true, filePath: agentsAbsPath };
   }
 
   const trimmed = content.trimEnd();

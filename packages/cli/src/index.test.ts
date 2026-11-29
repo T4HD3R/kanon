@@ -178,6 +178,53 @@ describe("kanon cli", () => {
     const missingPayload = JSON.parse(logs.join("\n")) as { kind: string };
     expect(missingPayload.kind).toBe("not-found");
     expect(process.exitCode).toBe(1);
+
+    // Supports `{ from: "user" }` argv mode
+    process.exitCode = undefined;
+    logs.length = 0;
+    await createProgram().parseAsync(["inspect", "--primary", "--cwd", repo, "--json"], {
+      from: "user",
+    });
+    const userModePayload = JSON.parse(logs.join("\n")) as { kind: string };
+    expect(userModePayload.kind).toBe("token");
+
+    // Rejects typo'd unknown flags before a positional target instead of misreporting too many args
+    const strictProgram = createProgram();
+    strictProgram.exitOverride();
+    for (const cmd of strictProgram.commands) {
+      cmd.exitOverride();
+      cmd.configureOutput({ writeErr: () => {} });
+    }
+    await expect(
+      strictProgram.parseAsync(["node", "kanon", "inspect", "--jsn", "button", "--cwd", repo]),
+    ).rejects.toThrow(/unknown option '--jsn'/i);
+
+    // Does not corrupt non-inspect commands whose option value happens to be named "inspect"
+    const inspectDir = path.join(repo, "inspect");
+    mkdirSync(path.join(inspectDir, "src", "styles"), { recursive: true });
+    writeFileSync(
+      path.join(inspectDir, "src", "styles", "global.css"),
+      ":root { --primary: #ff5500; }\n",
+      "utf8",
+    );
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(repo);
+      logs.length = 0;
+      await createProgram().parseAsync([
+        "node",
+        "kanon",
+        "check",
+        "--cwd",
+        "inspect",
+        "--no-baseline",
+        "--json",
+      ]);
+      const checkPayload = CheckReportSchema.parse(JSON.parse(logs.join("\n")));
+      expect(checkPayload.summary.errors).toBe(0);
+    } finally {
+      process.chdir(prevCwd);
+    }
   });
 
   it("supports check --changed and rejects combining --changed with --update-baseline", async () => {

@@ -45,16 +45,19 @@ export const CLI_VERSION = readPackageVersion();
 /**
  * Rewrites `kanon inspect --<css-token> [options]` so CSS custom properties starting with `--`
  * work directly as the `<target>` argument without requiring an explicit `--` separator,
- * while still letting Commander reject genuinely unknown flags.
+ * while still letting Commander reject genuinely unknown flags and leaving other commands untouched.
  */
-function normalizeInspectArgv(argv: readonly string[]): string[] {
-  const inspectIdx = argv.indexOf("inspect", 2);
-  if (inspectIdx === -1) {
+function normalizeInspectArgv(
+  argv: readonly string[],
+  from?: "node" | "electron" | "user",
+): string[] {
+  const cmdIdx = from === "user" ? 0 : 2;
+  if (argv[cmdIdx] !== "inspect") {
     return [...argv];
   }
 
-  const head = argv.slice(0, inspectIdx + 1);
-  const rest = argv.slice(inspectIdx + 1);
+  const head = argv.slice(0, cmdIdx + 1);
+  const rest = argv.slice(cmdIdx + 1);
   const optionTokens: string[] = [];
   let hasPositional = false;
   let cssTokenTarget: string | undefined;
@@ -88,7 +91,9 @@ function normalizeInspectArgv(argv: readonly string[]): string[] {
     optionTokens.push(arg);
   }
 
-  if (cssTokenTarget === undefined) {
+  // If a positional target was also provided (e.g. `kanon inspect --jsn button`),
+  // leave argv untouched so Commander reports the typo as an unknown option.
+  if (cssTokenTarget === undefined || hasPositional) {
     return [...argv];
   }
   return [...head, ...optionTokens, "--", cssTokenTarget];
@@ -682,7 +687,8 @@ export function createProgram(): Command {
     argv?: readonly string[],
     parseOptions?: Parameters<Command["parseAsync"]>[1],
   ) => {
-    const normalized = argv ? normalizeInspectArgv(argv) : normalizeInspectArgv(process.argv);
+    const sourceArgv = argv ?? process.argv;
+    const normalized = normalizeInspectArgv(sourceArgv, parseOptions?.from);
     return origParseAsync(normalized, parseOptions);
   };
 

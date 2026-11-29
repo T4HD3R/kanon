@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { CssTokenRecord, Diagnostic, Inventory, KanonConfig } from "@kanon/core";
 
 export type TokenSemanticGroup = "Surface" | "Color" | "Typography" | "Radius & Spacing" | "Other";
@@ -18,6 +19,11 @@ function escapeCell(value: string): string {
   return value.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
 }
 
+function normalizeRelPosix(p: string): string {
+  const normalized = path.posix.normalize(toPosix(p));
+  return normalized.startsWith("./") ? normalized.slice(2) : normalized;
+}
+
 /**
  * Resolves the canonical import specifier an AI agent should use for an installed UI primitive.
  * Prefers configured `uiImportAliases[0]` (e.g. `@/components/ui/button`, `@acme/ui/button`)
@@ -27,13 +33,13 @@ export function resolvePrimitiveImportPath(
   primFile: string,
   config?: Pick<KanonConfig, "uiDir" | "uiImportAliases">,
 ): string {
-  const normFile = toPosix(primFile).replace(/\.(?:tsx|ts|jsx|js|mjs|cjs)$/, "");
+  const normFile = normalizeRelPosix(primFile).replace(/\.(?:tsx|ts|jsx|js|mjs|cjs)$/, "");
   const primaryAlias = config?.uiImportAliases?.[0] ? toPosix(config.uiImportAliases[0]) : "";
   if (!primaryAlias) {
     return normFile;
   }
 
-  const normUiDir = config?.uiDir ? toPosix(config.uiDir) : "";
+  const normUiDir = config?.uiDir ? normalizeRelPosix(config.uiDir) : "";
   if (normUiDir && normFile.startsWith(`${normUiDir}/`)) {
     const relInsideUi = normFile.slice(normUiDir.length + 1);
     return `${primaryAlias}/${relInsideUi}`;

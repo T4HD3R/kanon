@@ -85,12 +85,13 @@ function buildPrimitiveResult(
     .map((f) => f.file)
     .toSorted();
 
-  const relatedDiagnostics = diagnostics.filter(
-    (d) =>
-      d.file === primitive.file ||
-      d.fingerprint.includes(`::${primitive.name}`) ||
-      d.fingerprint.includes(`::<${primitive.name}>`),
-  );
+  const relatedDiagnostics = diagnostics.filter((d) => {
+    if (d.file === primitive.file) {
+      return true;
+    }
+    const segments = d.fingerprint.split("::");
+    return segments.includes(primitive.name) || segments.includes(`<${primitive.name}>`);
+  });
 
   return {
     kind: "primitive",
@@ -113,9 +114,10 @@ function buildTokenResult(
     .toSorted((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
   const totalReferences = references.reduce((sum, r) => sum + r.count, 0);
   const docToken = inventory.docTokens.find((d) => d.name === token.name);
-  const relatedDiagnostics = diagnostics.filter(
-    (d) => d.fingerprint.includes(`::${token.name}`) || Boolean(d.items?.includes(token.name)),
-  );
+  const relatedDiagnostics = diagnostics.filter((d) => {
+    const segments = d.fingerprint.split("::");
+    return segments.includes(token.name) || Boolean(d.items?.includes(token.name));
+  });
 
   return {
     kind: "token",

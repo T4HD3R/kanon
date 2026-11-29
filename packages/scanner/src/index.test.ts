@@ -18,6 +18,7 @@ import {
   KANON_TOKENS_START,
   renderHtmlReport,
   renderSarifReport,
+  resolvePrimitiveImportPath,
   scanRepository,
   syncAgentsDoc,
   syncDesignDoc,
@@ -789,5 +790,79 @@ describe("@kanon/scanner", () => {
     expect(() =>
       syncAgentsDoc(path.join(repo, "..", "outside.md"), { boundaryRoot: repo }),
     ).toThrow(/outside repository boundary/i);
+
+    // Refuse unclosed start markers instead of duplicating and wiping human content
+    writeFileSync(
+      agentsPath,
+      `# AGENTS.md\n\n${KANON_AGENTS_START}\nHuman rules that must never be deleted.\n`,
+      "utf8",
+    );
+    expect(() => syncAgentsDoc(agentsPath, { boundaryRoot: repo })).toThrow(
+      /Malformed Kanon markers/i,
+    );
+
+    // Ignore markers documented inside Markdown fenced code blocks and append real block cleanly
+    writeFileSync(
+      agentsPath,
+      [
+        "# AGENTS.md",
+        "",
+        "Example markers:",
+        "```md",
+        KANON_AGENTS_START,
+        "example",
+        KANON_AGENTS_END,
+        "```",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const afterFence = syncAgentsDoc(agentsPath, { boundaryRoot: repo });
+    expect(afterFence.mode).toBe("appended");
+    const fencedText = readFileSync(agentsPath, "utf8");
+    expect(fencedText).toContain(`\`\`\`md\n${KANON_AGENTS_START}\nexample\n${KANON_AGENTS_END}`);
+    expect(fencedText.match(/kanon:agents:start/g)).toHaveLength(2);
+
+    // Do not falsely detect @shadcn/lint from unrelated ignorePatterns mentioning shadcn
+    const falsePositiveRepo = createFixtureRepo({
+      ".oxlintrc.json": JSON.stringify({ ignorePatterns: ["src/components/shadcn/**"] }),
+    });
+    expect(detectProjectTooling(falsePositiveRepo).hasShadcnLint).toBe(false);
+  });
+
+  it("handles leading ./ in uiDir for nested primitive imports and avoids substring collisions in inspect", async () => {
+    expect(
+      resolvePrimitiveImportPath("src/components/ui/forms/date-picker.tsx", {
+        uiDir: "./src/components/ui",
+        uiImportAliases: ["@/components/ui"],
+      }),
+    ).toBe("@/components/ui/forms/date-picker");
+
+    const repo = createFixtureRepo({
+      "src/styles/global.css": ":root { --primary: #ff5500; }\n",
+      "src/components/ui/button.tsx": "export function Button() { return null; }\n",
+      "src/components/ui/button-group.tsx": "export function ButtonGroup() { return null; }\n",
+      "src/App.tsx": [
+        "import { Button } from '@/components/ui/button';",
+        "export const App = () => <Button className='bg-(--primary) text-(--primary-hover)' />;",
+      ].join("\n"),
+    });
+
+    const config = KanonConfigSchema.parse({});
+    const { inventory, diagnostics } = await scanRepository(repo, config);
+
+    // `--primary-hover` is undefined, NOT `--primary`
+    const primaryInspect = inspectTarget(inventory, diagnostics, "--primary", config);
+    expect(primaryInspect.kind).toBe("token");
+    if (primaryInspect.kind === "token") {
+      expect(primaryInspect.relatedDiagnostics).toEqual([]);
+    }
+
+    // `button-group` is unused, NOT `button`
+    const buttonInspect = inspectTarget(inventory, diagnostics, "button", config);
+    expect(buttonInspect.kind).toBe("primitive");
+    if (buttonInspect.kind === "primitive") {
+      expect(buttonInspect.relatedDiagnostics).toEqual([]);
+    }
   });
 });
