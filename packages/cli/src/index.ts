@@ -15,9 +15,11 @@ import {
   applyBaseline,
   type BaselineDiff,
   createBaseline,
+  discoverProjectConfig,
   renderHtmlReport,
   renderSarifReport,
   scanRepository,
+  syncDesignDoc,
 } from "@kanon/scanner";
 import { Command } from "commander";
 import pc from "picocolors";
@@ -32,15 +34,7 @@ function loadConfig(cwd: string): KanonConfig {
     return KanonConfigSchema.parse(raw);
   }
 
-  const cssCandidates = [
-    "src/styles/global.css",
-    "src/app/globals.css",
-    "src/index.css",
-    "src/globals.css",
-  ];
-  const detectedCss = cssCandidates.find((c) => existsSync(path.resolve(absCwd, c)));
-
-  return KanonConfigSchema.parse(detectedCss ? { cssEntry: detectedCss } : {});
+  return discoverProjectConfig(absCwd).config;
 }
 
 function loadBaseline(cwd: string): Baseline | undefined {
@@ -168,6 +162,75 @@ export function createProgram(): Command {
           pc.dim(
             "  Read-only mode. Pass --write to emit .kanon/.cache/inventory.json & context.md.",
           ),
+        );
+      }
+    });
+
+  program
+    .command("sync")
+    .description("Sync DESIGN.md token table from CSS source of truth and refresh .kanon/.cache/")
+    .option("--cwd <dir>", "Target frontend directory", ".")
+    .option(
+      "--init-block",
+      "Append a managed <!-- kanon:tokens:start/end --> block when missing",
+      false,
+    )
+    .option("--json", "Output sync result JSON", false)
+    .action(async (options: { cwd: string; initBlock: boolean; json: boolean }) => {
+      const absCwd = path.resolve(options.cwd);
+      const config = loadConfig(absCwd);
+      const firstScan = await scanRepository(absCwd, config);
+
+      const docAbsPath = path.resolve(absCwd, config.root, config.designDoc);
+      const docSync = syncDesignDoc(docAbsPath, firstScan.inventory.cssTokens, {
+        initBlock: options.initBlock,
+      });
+
+      const finalScan = docSync.updated ? await scanRepository(absCwd, config) : firstScan;
+      const cacheDir = path.resolve(absCwd, KANON_PATHS.cacheDir);
+      mkdirSync(cacheDir, { recursive: true });
+      writeFileSync(path.join(cacheDir, ".gitignore"), "*\n!.gitignore\n", "utf8");
+      writeFileSync(
+        path.resolve(absCwd, KANON_PATHS.inventory),
+        `${JSON.stringify(finalScan.inventory, null, 2)}\n`,
+        "utf8",
+      );
+      writeFileSync(path.resolve(absCwd, KANON_PATHS.context), finalScan.contextMarkdown, "utf8");
+
+      if (options.json) {
+        console.log(
+          JSON.stringify(
+            {
+              designDoc: config.designDoc,
+              docSync,
+              cacheUpdated: [KANON_PATHS.inventory, KANON_PATHS.context],
+            },
+            null,
+            2,
+          ),
+        );
+        return;
+      }
+
+      console.log(
+        `${pc.bold("kanon sync")} ${pc.dim(`(${finalScan.inventory.durationMs}ms)`)} — refreshed ${pc.cyan(KANON_PATHS.inventory)} & ${pc.cyan(KANON_PATHS.context)}`,
+      );
+      if (docSync.mode === "skipped") {
+        console.log(
+          pc.dim(
+            `  ${config.designDoc} not found (pass --init-block to create a managed token doc).`,
+          ),
+        );
+      } else if (docSync.updated) {
+        console.log(
+          `  ${pc.green("✓")} Synced ${config.designDoc} (${docSync.mode}, ${docSync.updatedCount} token row(s)).`,
+        );
+      } else {
+        console.log(`  ${pc.dim(`${config.designDoc} already up to date (${docSync.mode}).`)}`);
+      }
+      if (docSync.remainingMissing.length > 0) {
+        console.log(
+          `  ${pc.yellow("!")} Unmanaged doc still lists missing token(s): ${docSync.remainingMissing.join(", ")} (remove manually or use <!-- kanon:tokens:start/end -->).`,
         );
       }
     });
