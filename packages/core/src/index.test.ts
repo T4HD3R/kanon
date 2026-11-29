@@ -72,8 +72,26 @@ describe("@kanon/core schemas", () => {
 
     const baseline = BaselineSchema.parse({
       updatedAt: "2026-11-29T00:00:00.000Z",
+      entries: [
+        {
+          fingerprint: "kanon/token-drift::DESIGN.md",
+          ruleId: "kanon/token-drift",
+          file: "DESIGN.md",
+          severity: "error",
+          items: ["--accent-text", "--primary"],
+        },
+        {
+          fingerprint: "kanon/repeated-arbitrary-value::text-[11px]",
+          ruleId: "kanon/repeated-arbitrary-value",
+          file: "src/App.tsx",
+          severity: "warn",
+          count: 5,
+        },
+      ],
     });
     expect(baseline.version).toBe(1);
-    expect(baseline.entries).toEqual([]);
+    expect(baseline.entries).toHaveLength(2);
+    expect(baseline.entries[0]?.items).toEqual(["--accent-text", "--primary"]);
+    expect(baseline.entries[1]?.count).toBe(5);
   });
 });
