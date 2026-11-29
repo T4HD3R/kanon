@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,12 +7,19 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   applyBaseline,
   createBaseline,
+  detectProjectTooling,
   discoverProjectConfig,
+  filterDiagnosticsByChangedFiles,
+  getChangedFiles,
+  inspectTarget,
+  KANON_AGENTS_END,
+  KANON_AGENTS_START,
   KANON_TOKENS_END,
   KANON_TOKENS_START,
   renderHtmlReport,
   renderSarifReport,
   scanRepository,
+  syncAgentsDoc,
   syncDesignDoc,
 } from "./index.js";
 
@@ -558,5 +566,228 @@ describe("@kanon/scanner", () => {
     expect(diff.resolved.map((e) => e.fingerprint)).toEqual([
       "kanon/shadow-ui::src/styles/global.css::.cf-panel",
     ]);
+  });
+
+  it("renders untruncated semantic-grouped context.md with resolved import paths", async () => {
+    const extraTokens = Array.from(
+      { length: 45 },
+      (_, i) => `  --color-extra-${i + 1}: #111111;`,
+    ).join("\n");
+    const repo = createFixtureRepo({
+      "components.json": JSON.stringify({
+        tailwind: { css: "src/styles/global.css" },
+        aliases: { ui: "@/components/ui" },
+      }),
+      "src/styles/global.css": [
+        ":root {",
+        "  --background: #ffffff;",
+        "  --card: #f9f9f9;",
+        "  --card-foreground: #111111;",
+        "  --font-sans: Inter, sans-serif;",
+        "  --radius-md: 8px;",
+        "  --custom-motion-ease: cubic-bezier(0.2, 0, 0, 1);",
+        extraTokens,
+        "}",
+        ".dark {",
+        "  --background: #0a0a0a;",
+        "}",
+      ].join("\n"),
+      "src/components/ui/card.tsx": [
+        "import { cva } from 'class-variance-authority';",
+        "export const cardVariants = cva('rounded', {",
+        "  variants: {",
+        "    tone: { a: '', b: '', c: '', d: '' },",
+        "    size: { xs: '', sm: '', md: '', lg: '' },",
+        "  },",
+        "});",
+        "export function Card() { return null; }",
+        "export function CardHeader() { return null; }",
+        "export function CardTitle() { return null; }",
+        "export function CardDescription() { return null; }",
+        "export function CardContent() { return null; }",
+        "export function CardFooter() { return null; }",
+        "export function CardAction() { return null; }",
+      ].join("\n"),
+      "src/App.tsx":
+        "import { Card } from '@/components/ui/card'; export const App = () => <Card />;",
+    });
+
+    const { config } = discoverProjectConfig(repo);
+    const result = await scanRepository(repo, config);
+
+    expect(result.contextMarkdown).toContain("| `card` | `@/components/ui/card` |");
+    // All 8 exports and all 8 variants must appear without the old 6-item cutoff
+    expect(result.contextMarkdown).toContain("CardAction");
+    expect(result.contextMarkdown).toContain("tone:d");
+    // Semantic grouping and zero 40-token truncation
+    expect(result.contextMarkdown).toContain("### Surface (");
+    expect(result.contextMarkdown).toContain("### Color (");
+    expect(result.contextMarkdown).toContain("### Typography (");
+    expect(result.contextMarkdown).toContain("### Radius & Spacing (");
+    expect(result.contextMarkdown).toContain("### Other (");
+    expect(result.contextMarkdown).toContain("`--color-extra-45`");
+    expect(result.contextMarkdown).toContain("| `--background` | `#ffffff` | `#0a0a0a` |");
+  });
+
+  it("inspects primitives by name or export, CSS tokens with or without --, and suggests alternatives", async () => {
+    const repo = createFixtureRepo({
+      "components.json": JSON.stringify({
+        tailwind: { css: "src/styles/global.css" },
+        aliases: { ui: "@/components/ui" },
+      }),
+      "src/styles/global.css": ":root { --primary: #ff5500; }\n.dark { --primary: #ff8844; }\n",
+      "src/components/ui/card.tsx": [
+        "export function Card() { return null; }",
+        "export function CardHeader() { return null; }",
+      ].join("\n"),
+      "src/App.tsx": [
+        "import { CardHeader } from '@/components/ui/card';",
+        "export function App() { return <div className='bg-(--primary)'><CardHeader /></div>; }",
+      ].join("\n"),
+    });
+
+    const { config } = discoverProjectConfig(repo);
+    const { inventory, diagnostics } = await scanRepository(repo, config);
+
+    const byName = inspectTarget(inventory, diagnostics, "card", config);
+    expect(byName.kind).toBe("primitive");
+    if (byName.kind === "primitive") {
+      expect(byName.importPath).toBe("@/components/ui/card");
+      expect(byName.usedInFiles).toEqual(["src/App.tsx"]);
+    }
+
+    const byExport = inspectTarget(inventory, diagnostics, "CardHeader", config);
+    expect(byExport.kind).toBe("primitive");
+    if (byExport.kind === "primitive") {
+      expect(byExport.primitive.name).toBe("card");
+    }
+
+    const byToken = inspectTarget(inventory, diagnostics, "--primary", config);
+    expect(byToken.kind).toBe("token");
+    if (byToken.kind === "token") {
+      expect(byToken.group).toBe("Color");
+      expect(byToken.token.lightValue).toBe("#ff5500");
+      expect(byToken.token.darkValue).toBe("#ff8844");
+      expect(byToken.totalReferences).toBe(1);
+    }
+
+    const byBareToken = inspectTarget(inventory, diagnostics, "primary", config);
+    expect(byBareToken.kind).toBe("token");
+
+    const missing = inspectTarget(inventory, diagnostics, "prim", config);
+    expect(missing.kind).toBe("not-found");
+    if (missing.kind === "not-found") {
+      expect(missing.suggestions).toContain("--primary");
+    }
+  });
+
+  it("filters diagnostics with git --changed including untracked files and CSS cross-file impact", async () => {
+    const repo = createFixtureRepo({
+      "src/styles/global.css": ":root { --primary: #111111; }\n",
+      "src/components/ui/button.tsx": "export function Button() { return null; }\n",
+      "src/Legacy.tsx": "export function Legacy() { return <button type='button'>Old</button>; }\n",
+      "src/Clean.tsx":
+        "import { Button } from '@/components/ui/button'; export const Clean = () => <Button />;\n",
+    });
+
+    const git = (args: string[]) =>
+      execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    git(["init"]);
+    git(["config", "user.email", "test@kanon.dev"]);
+    git(["config", "user.name", "Kanon Test"]);
+    git(["add", "."]);
+    git(["commit", "-m", "initial"]);
+
+    // Add an untracked UI file with an undefined token; Legacy.tsx remains untouched
+    writeFileSync(
+      path.join(repo, "src/NewView.tsx"),
+      "export function NewView() { return <div className='bg-(--ghost)' />; }\n",
+      "utf8",
+    );
+
+    const config = KanonConfigSchema.parse({});
+    const scan = await scanRepository(repo, config);
+    const changed = getChangedFiles(repo);
+    expect(changed.files).toEqual(["src/NewView.tsx"]);
+
+    const filtered = filterDiagnosticsByChangedFiles(
+      scan.diagnostics,
+      scan.inventory,
+      changed.files,
+    );
+    expect(filtered.map((d) => `${d.ruleId}:${d.file}`)).toEqual([
+      "kanon/undefined-token:src/NewView.tsx",
+    ]);
+
+    // Modifying CSS entry propagates to undefined-token even in untouched TSX files
+    writeFileSync(path.join(repo, "src/styles/global.css"), ":root {}\n", "utf8");
+    writeFileSync(
+      path.join(repo, "src/UntouchedRef.tsx"),
+      "export function UntouchedRef() { return <div className='bg-(--primary)' />; }\n",
+      "utf8",
+    );
+    git(["add", "src/UntouchedRef.tsx"]);
+    git(["commit", "-m", "add ref"]);
+    // Keep only global.css modified in working tree
+    rmSync(path.join(repo, "src/NewView.tsx"));
+    writeFileSync(path.join(repo, "src/styles/global.css"), ":root { --other: #222; }\n", "utf8");
+
+    const scanAfterCss = await scanRepository(repo, config);
+    const changedCss = getChangedFiles(repo);
+    expect(changedCss.files).toEqual(["src/styles/global.css"]);
+    const cssFiltered = filterDiagnosticsByChangedFiles(
+      scanAfterCss.diagnostics,
+      scanAfterCss.inventory,
+      changedCss.files,
+    );
+    expect(
+      cssFiltered.some(
+        (d) => d.ruleId === "kanon/undefined-token" && d.file === "src/UntouchedRef.tsx",
+      ),
+    ).toBe(true);
+
+    // Reject option-like base refs and non-git directories loudly
+    expect(() => getChangedFiles(repo, "--output=/tmp/evil")).toThrow(/Invalid git base ref/i);
+    const nonGit = createFixtureRepo({ "a.txt": "hi" });
+    expect(() => getChangedFiles(nonGit)).toThrow(/Git repository/i);
+  });
+
+  it("detects sibling tooling and idempotently syncs managed AGENTS.md block within boundary", () => {
+    const repo = createFixtureRepo({
+      "package.json": JSON.stringify({
+        devDependencies: {
+          oxlint: "^1.0.0",
+          "@shadcn/lint": "^0.1.0",
+          tailwindcss: "^4.1.0",
+        },
+      }),
+      "components.json": "{}",
+    });
+
+    const tooling = detectProjectTooling(repo);
+    expect(tooling).toEqual({
+      hasComponentsJson: true,
+      hasOxlint: true,
+      hasShadcnLint: true,
+      hasTailwindV4: true,
+      hasAgentsMd: false,
+    });
+
+    const agentsPath = path.join(repo, "AGENTS.md");
+    const first = syncAgentsDoc(agentsPath, { boundaryRoot: repo });
+    expect(first.mode).toBe("created");
+    expect(first.updated).toBe(true);
+    const createdText = readFileSync(agentsPath, "utf8");
+    expect(createdText).toContain(KANON_AGENTS_START);
+    expect(createdText).toContain(KANON_AGENTS_END);
+
+    const second = syncAgentsDoc(agentsPath, { boundaryRoot: repo });
+    expect(second.mode).toBe("unchanged");
+    expect(second.updated).toBe(false);
+
+    // Reject writing outside boundary
+    expect(() =>
+      syncAgentsDoc(path.join(repo, "..", "outside.md"), { boundaryRoot: repo }),
+    ).toThrow(/outside repository boundary/i);
   });
 });

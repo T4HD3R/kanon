@@ -1,0 +1,190 @@
+import type {
+  CssTokenRecord,
+  Diagnostic,
+  DocTokenRecord,
+  Inventory,
+  KanonConfig,
+  PrimitiveRecord,
+  TokenReferenceRecord,
+} from "@kanon/core";
+import {
+  classifyTokenGroup,
+  resolvePrimitiveImportPath,
+  type TokenSemanticGroup,
+} from "./context-renderer.js";
+
+export interface InspectPrimitiveResult {
+  kind: "primitive";
+  query: string;
+  primitive: PrimitiveRecord;
+  importPath: string;
+  usedInFiles: string[];
+  relatedDiagnostics: Diagnostic[];
+}
+
+export interface InspectTokenResult {
+  kind: "token";
+  query: string;
+  group: TokenSemanticGroup;
+  token: CssTokenRecord;
+  docToken?: DocTokenRecord;
+  references: TokenReferenceRecord[];
+  totalReferences: number;
+  relatedDiagnostics: Diagnostic[];
+}
+
+export interface InspectNotFoundResult {
+  kind: "not-found";
+  query: string;
+  suggestions: string[];
+}
+
+export type InspectResult = InspectPrimitiveResult | InspectTokenResult | InspectNotFoundResult;
+
+function buildSuggestions(inventory: Inventory, query: string): string[] {
+  const needle = query.trim().toLowerCase().replace(/^--/, "");
+  if (!needle) {
+    return [
+      ...inventory.primitives.slice(0, 5).map((p) => p.name),
+      ...inventory.cssTokens.slice(0, 5).map((t) => t.name),
+    ];
+  }
+
+  const scored: Array<{ label: string; score: number }> = [];
+  for (const prim of inventory.primitives) {
+    const lowerName = prim.name.toLowerCase();
+    if (lowerName.includes(needle) || needle.includes(lowerName)) {
+      scored.push({ label: prim.name, score: lowerName.startsWith(needle) ? 3 : 2 });
+    } else if (prim.exports.some((e) => e.toLowerCase().includes(needle))) {
+      scored.push({ label: prim.name, score: 1 });
+    }
+  }
+  for (const tok of inventory.cssTokens) {
+    const lowerTok = tok.name.toLowerCase();
+    const stripped = lowerTok.slice(2);
+    if (lowerTok.includes(needle) || stripped.includes(needle)) {
+      scored.push({ label: tok.name, score: stripped.startsWith(needle) ? 3 : 2 });
+    }
+  }
+
+  return scored
+    .toSorted((a, b) => b.score - a.score || a.label.localeCompare(b.label))
+    .slice(0, 8)
+    .map((item) => item.label);
+}
+
+function buildPrimitiveResult(
+  inventory: Inventory,
+  diagnostics: readonly Diagnostic[],
+  query: string,
+  primitive: PrimitiveRecord,
+  config?: Pick<KanonConfig, "uiDir" | "uiImportAliases">,
+): InspectPrimitiveResult {
+  const usedInFiles = inventory.files
+    .filter((f) => f.uiImports.includes(primitive.name))
+    .map((f) => f.file)
+    .toSorted();
+
+  const relatedDiagnostics = diagnostics.filter(
+    (d) =>
+      d.file === primitive.file ||
+      d.fingerprint.includes(`::${primitive.name}`) ||
+      d.fingerprint.includes(`::<${primitive.name}>`),
+  );
+
+  return {
+    kind: "primitive",
+    query,
+    primitive,
+    importPath: resolvePrimitiveImportPath(primitive.file, config),
+    usedInFiles,
+    relatedDiagnostics,
+  };
+}
+
+function buildTokenResult(
+  inventory: Inventory,
+  diagnostics: readonly Diagnostic[],
+  query: string,
+  token: CssTokenRecord,
+): InspectTokenResult {
+  const references = inventory.tokenReferences
+    .filter((r) => r.token === token.name)
+    .toSorted((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  const totalReferences = references.reduce((sum, r) => sum + r.count, 0);
+  const docToken = inventory.docTokens.find((d) => d.name === token.name);
+  const relatedDiagnostics = diagnostics.filter(
+    (d) => d.fingerprint.includes(`::${token.name}`) || Boolean(d.items?.includes(token.name)),
+  );
+
+  return {
+    kind: "token",
+    query,
+    group: classifyTokenGroup(token.name),
+    token,
+    ...(docToken ? { docToken } : {}),
+    references,
+    totalReferences,
+    relatedDiagnostics,
+  };
+}
+
+/**
+ * Inspects a single UI primitive (by file stem or exported component symbol)
+ * or CSS custom property token (with or without leading `--`) on demand.
+ */
+export function inspectTarget(
+  inventory: Inventory,
+  diagnostics: readonly Diagnostic[],
+  rawQuery: string,
+  config?: Pick<KanonConfig, "uiDir" | "uiImportAliases">,
+): InspectResult {
+  const query = rawQuery.trim();
+  const lower = query.toLowerCase();
+
+  // Explicit `--token` lookup
+  if (query.startsWith("--")) {
+    const token =
+      inventory.cssTokens.find((t) => t.name === query) ??
+      inventory.cssTokens.find((t) => t.name.toLowerCase() === lower);
+    if (token) {
+      return buildTokenResult(inventory, diagnostics, query, token);
+    }
+    return {
+      kind: "not-found",
+      query,
+      suggestions: buildSuggestions(inventory, query),
+    };
+  }
+
+  // Primitive match by exact name (case-insensitive)
+  const byName =
+    inventory.primitives.find((p) => p.name === query) ??
+    inventory.primitives.find((p) => p.name.toLowerCase() === lower);
+  if (byName) {
+    return buildPrimitiveResult(inventory, diagnostics, query, byName, config);
+  }
+
+  // Primitive match by exported symbol (e.g. `CardHeader` -> `card`)
+  const byExport =
+    inventory.primitives.find((p) => p.exports.includes(query)) ??
+    inventory.primitives.find((p) => p.exports.some((e) => e.toLowerCase() === lower));
+  if (byExport) {
+    return buildPrimitiveResult(inventory, diagnostics, query, byExport, config);
+  }
+
+  // Fallback: token match without leading `--` (e.g. `primary` -> `--primary`)
+  const tokenPrefixed = `--${query}`;
+  const tokenByBareName =
+    inventory.cssTokens.find((t) => t.name === tokenPrefixed) ??
+    inventory.cssTokens.find((t) => t.name.toLowerCase() === `--${lower}`);
+  if (tokenByBareName) {
+    return buildTokenResult(inventory, diagnostics, query, tokenByBareName);
+  }
+
+  return {
+    kind: "not-found",
+    query,
+    suggestions: buildSuggestions(inventory, query),
+  };
+}

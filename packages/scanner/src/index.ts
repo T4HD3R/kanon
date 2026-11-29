@@ -22,7 +22,12 @@ import { getManagedTokenBlockLineRange } from "./doc-sync.js";
 export { applyBaseline, type BaselineDiff, createBaseline } from "./baseline.js";
 export { evaluateRules } from "./check.js";
 export { type DiscoveredProjectConfig, discoverProjectConfig } from "./config-discovery.js";
-export { renderContextMarkdown } from "./context-renderer.js";
+export {
+  classifyTokenGroup,
+  renderContextMarkdown,
+  resolvePrimitiveImportPath,
+  type TokenSemanticGroup,
+} from "./context-renderer.js";
 export {
   type DocSyncResult,
   hasManagedTokenBlock,
@@ -30,7 +35,28 @@ export {
   KANON_TOKENS_START,
   syncDesignDoc,
 } from "./doc-sync.js";
+export {
+  type ChangedFilesResult,
+  filterDiagnosticsByChangedFiles,
+  getChangedFiles,
+} from "./git-changed.js";
 export { type HtmlReportInput, renderHtmlReport } from "./html-reporter.js";
+export {
+  type AgentsSyncResult,
+  detectProjectTooling,
+  KANON_AGENTS_END,
+  KANON_AGENTS_START,
+  type ProjectToolingInfo,
+  renderAgentsGuardrailBlock,
+  syncAgentsDoc,
+} from "./init-helper.js";
+export {
+  type InspectNotFoundResult,
+  type InspectPrimitiveResult,
+  type InspectResult,
+  type InspectTokenResult,
+  inspectTarget,
+} from "./inspect.js";
 export { renderSarifReport, type SarifLog } from "./sarif-reporter.js";
 
 export interface ScanResult {
@@ -236,7 +262,7 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
     ignoredGodViewFiles,
     ignoredStateSoupFiles,
   });
-  const contextMarkdown = renderContextMarkdown(inventory, diagnostics);
+  const contextMarkdown = renderContextMarkdown(inventory, diagnostics, config);
 
   return { inventory, diagnostics, contextMarkdown };
 }
