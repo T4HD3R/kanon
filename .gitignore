@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+.turbo/
+.kanon/.cache/
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
+.env
+.env.local
+.env.*.local

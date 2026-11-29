@@ -1,0 +1,26 @@
+name: Feature Request
+description: Propose a new CLI capability, framework adapter, or asset provider.
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Engineering problem
+      description: What real-world production UI issue does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the CLI UX, schema changes, or adapter contract you envision.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Can existing tools (e.g. oxlint, @shadcn/lint, Style Dictionary) already solve this?
+    validations:
+      required: false

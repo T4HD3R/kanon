@@ -1,0 +1,26 @@
+{
+  "name": "kanon",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "bin": {
+    "kanon": "./dist/cli.js"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@kanon/core": "workspace:*",
+    "@kanon/scanner": "workspace:*",
+    "commander": "^15.1.0",
+    "picocolors": "^1.1.1"
+  }
+}

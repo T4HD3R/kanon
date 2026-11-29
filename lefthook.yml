@@ -1,0 +1,22 @@
+pre-commit:
+  parallel: true
+  commands:
+    lint:
+      glob: "*.{js,mjs,cjs,ts,tsx,mts,cts}"
+      run: pnpm exec oxlint {staged_files}
+    format:
+      glob: "*.{js,mjs,cjs,ts,tsx,mts,cts,json,md,yaml,yml}"
+      run: pnpm exec oxfmt --check {staged_files}
+
+commit-msg:
+  commands:
+    conventional-english:
+      run: node scripts/check-commit-msg.mjs {1}
+
+pre-push:
+  parallel: true
+  commands:
+    typecheck:
+      run: pnpm typecheck
+    test:
+      run: pnpm test

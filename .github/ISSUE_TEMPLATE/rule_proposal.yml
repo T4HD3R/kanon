@@ -1,0 +1,38 @@
+name: Rule Proposal
+description: Propose a new deterministic Kanon check rule for AI-generated UI.
+title: "feat(scanner): "
+labels: ["rule-proposal"]
+body:
+  - type: input
+    id: rule-id
+    attributes:
+      label: Proposed rule ID
+      placeholder: "e.g. shadow-ui-primitive, missing-empty-state"
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Applicable surface profiles
+      multiple: true
+      options:
+        - marketing
+        - workspace
+        - admin
+        - mobile
+    validations:
+      required: true
+  - type: textarea
+    id: rationale
+    attributes:
+      label: Why deterministic enforcement is needed
+      description: Explain the concrete AI slop failure mode and why prompt-only guidance fails.
+    validations:
+      required: true
+  - type: textarea
+    id: examples
+    attributes:
+      label: Failing vs. passing code examples
+      description: Provide one minimal violation and one compliant example to gauge false-positive risk.
+    validations:
+      required: true

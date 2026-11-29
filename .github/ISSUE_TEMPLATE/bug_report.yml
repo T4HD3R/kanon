@@ -1,0 +1,34 @@
+name: Bug Report
+description: Report a scanner bug, false positive/negative, schema error, or CLI crash.
+title: "fix: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the bug and its impact.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Command run, relevant `.kanon/config.json`, and minimal code snippet or fixture.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What Kanon should have reported or produced instead.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, Node version, pnpm version, and target stack (e.g. React 19 / Tailwind v4 / Base UI).
+      placeholder: "Windows 11 / Node 24 / React 19 + Tailwind v4 + @coss"
+    validations:
+      required: true
