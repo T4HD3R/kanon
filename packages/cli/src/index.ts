@@ -14,17 +14,85 @@ import {
 import {
   applyBaseline,
   type BaselineDiff,
+  type ChangedFilesResult,
   createBaseline,
+  detectProjectTooling,
   discoverProjectConfig,
+  filterDiagnosticsByChangedFiles,
+  getChangedFiles,
+  type InspectResult,
+  inspectTarget,
   renderHtmlReport,
   renderSarifReport,
   scanRepository,
+  syncAgentsDoc,
   syncDesignDoc,
 } from "@kanon/scanner";
 import { Command } from "commander";
 import pc from "picocolors";
 
-export const CLI_VERSION = "0.1.0";
+function readPackageVersion(): string {
+  const pkgUrl = new URL("../package.json", import.meta.url);
+  const parsed = JSON.parse(readFileSync(pkgUrl, "utf8")) as { version?: unknown };
+  if (typeof parsed.version !== "string" || parsed.version.length === 0) {
+    throw new Error(`Invalid or missing version field in ${pkgUrl.pathname}`);
+  }
+  return parsed.version;
+}
+
+export const CLI_VERSION = readPackageVersion();
+
+/**
+ * Rewrites `kanon inspect --<css-token> [options]` so CSS custom properties starting with `--`
+ * work directly as the `<target>` argument without requiring an explicit `--` separator,
+ * while still letting Commander reject genuinely unknown flags.
+ */
+function normalizeInspectArgv(argv: readonly string[]): string[] {
+  const inspectIdx = argv.indexOf("inspect", 2);
+  if (inspectIdx === -1) {
+    return [...argv];
+  }
+
+  const head = argv.slice(0, inspectIdx + 1);
+  const rest = argv.slice(inspectIdx + 1);
+  const optionTokens: string[] = [];
+  let hasPositional = false;
+  let cssTokenTarget: string | undefined;
+
+  for (let i = 0; i < rest.length; i += 1) {
+    const arg = rest[i] ?? "";
+    if (arg === "--") {
+      return [...argv];
+    }
+    if (arg === "--cwd") {
+      optionTokens.push(arg);
+      if (i + 1 < rest.length) {
+        optionTokens.push(rest[i + 1] ?? "");
+        i += 1;
+      }
+      continue;
+    }
+    if (arg.startsWith("--cwd=") || arg === "--json" || arg === "-h" || arg === "--help") {
+      optionTokens.push(arg);
+      continue;
+    }
+    if (!arg.startsWith("-")) {
+      hasPositional = true;
+      optionTokens.push(arg);
+      continue;
+    }
+    if (!hasPositional && cssTokenTarget === undefined && /^--[a-zA-Z0-9_-]+$/.test(arg)) {
+      cssTokenTarget = arg;
+      continue;
+    }
+    optionTokens.push(arg);
+  }
+
+  if (cssTokenTarget === undefined) {
+    return [...argv];
+  }
+  return [...head, ...optionTokens, "--", cssTokenTarget];
+}
 
 function loadConfig(cwd: string): KanonConfig {
   const absCwd = path.resolve(cwd);
@@ -46,6 +114,18 @@ function loadBaseline(cwd: string): Baseline | undefined {
   return BaselineSchema.parse(raw);
 }
 
+function writeCacheFiles(absCwd: string, inventory: unknown, contextMarkdown: string): void {
+  const cacheDir = path.resolve(absCwd, KANON_PATHS.cacheDir);
+  mkdirSync(cacheDir, { recursive: true });
+  writeFileSync(path.join(cacheDir, ".gitignore"), "*\n!.gitignore\n", "utf8");
+  writeFileSync(
+    path.resolve(absCwd, KANON_PATHS.inventory),
+    `${JSON.stringify(inventory, null, 2)}\n`,
+    "utf8",
+  );
+  writeFileSync(path.resolve(absCwd, KANON_PATHS.context), contextMarkdown, "utf8");
+}
+
 function formatDiagnostics(diagnostics: readonly Diagnostic[]): void {
   const grouped = new Map<string, Diagnostic[]>();
   for (const d of diagnostics) {
@@ -54,21 +134,36 @@ function formatDiagnostics(diagnostics: readonly Diagnostic[]): void {
     grouped.set(d.ruleId, list);
   }
 
-  for (const [ruleId, items] of grouped) {
+  const severityRank: Record<Diagnostic["severity"], number> = {
+    error: 0,
+    warn: 1,
+    advisory: 2,
+  };
+  const sortedGroups = [...grouped.entries()].toSorted(
+    ([, a], [, b]) =>
+      (severityRank[a[0]?.severity ?? "warn"] ?? 1) - (severityRank[b[0]?.severity ?? "warn"] ?? 1),
+  );
+
+  for (const [ruleId, items] of sortedGroups) {
     const sev = items[0]?.severity ?? "warn";
     const badge =
       sev === "error" ? pc.red("ERROR") : sev === "warn" ? pc.yellow("WARN") : pc.blue("ADVISORY");
     console.log(`\n${badge} ${pc.bold(ruleId)} ${pc.dim(`(${items.length})`)}`);
-    for (const item of items) {
+
+    // Always list every error; keep warn/advisory compact for a scannable one-screen summary
+    const maxItems = sev === "error" ? items.length : 8;
+    const shown = items.slice(0, maxItems);
+
+    for (const item of shown) {
       console.log(`  ${pc.cyan(`${item.file}:${item.line}`)} — ${item.message}`);
       if (item.locations && item.locations.length > 1) {
         const preview = item.locations
-          .slice(0, 5)
+          .slice(0, 4)
           .map((loc) => `${loc.file}:${loc.line}`)
           .join(", ");
         const more =
-          item.locations.length > 5
-            ? ` (+${item.locations.length - 5} more in --json/--sarif)`
+          item.locations.length > 4
+            ? ` (+${item.locations.length - 4} more in --json/--sarif)`
             : "";
         console.log(`    ${pc.dim(`Locations (${item.locations.length}): ${preview}${more}`)}`);
       }
@@ -78,6 +173,77 @@ function formatDiagnostics(diagnostics: readonly Diagnostic[]): void {
       } else if (item.suggestion) {
         console.log(`    ${pc.dim(`→ ${item.suggestion}`)}`);
       }
+    }
+
+    if (items.length > maxItems) {
+      console.log(
+        `  ${pc.dim(`... +${items.length - maxItems} more ${ruleId} finding(s) (run with --json for full list)`)}`,
+      );
+    }
+  }
+}
+
+function formatInspectResult(result: InspectResult): void {
+  if (result.kind === "not-found") {
+    console.error(`${pc.red("✗")} No primitive or CSS token matching "${result.query}".`);
+    if (result.suggestions.length > 0) {
+      console.error(`  ${pc.dim("Closest matches:")} ${result.suggestions.join(", ")}`);
+    }
+    return;
+  }
+
+  if (result.kind === "primitive") {
+    const p = result.primitive;
+    console.log(`${pc.bold(p.name)} ${pc.dim("(UI primitive)")}`);
+    console.log(`  ${pc.dim("File:")}     ${pc.cyan(`${p.file}:${p.line}`)}`);
+    console.log(`  ${pc.dim("Import:")}   ${pc.green(result.importPath)}`);
+    console.log(`  ${pc.dim("Exports:")}  ${p.exports.length > 0 ? p.exports.join(", ") : "-"}`);
+    console.log(`  ${pc.dim("Variants:")} ${p.variants.length > 0 ? p.variants.join(", ") : "-"}`);
+    console.log(`  ${pc.dim("Usages:")}   ${p.usageCount} file(s)`);
+    if (result.usedInFiles.length > 0) {
+      const preview = result.usedInFiles.slice(0, 15);
+      for (const file of preview) {
+        console.log(`    - ${file}`);
+      }
+      if (result.usedInFiles.length > preview.length) {
+        console.log(`    ${pc.dim(`... +${result.usedInFiles.length - preview.length} more`)}`);
+      }
+    }
+    if (result.relatedDiagnostics.length > 0) {
+      console.log(`  ${pc.dim("Findings:")}`);
+      for (const d of result.relatedDiagnostics) {
+        console.log(`    - [${d.severity.toUpperCase()}] ${d.ruleId}: ${d.message}`);
+      }
+    }
+    return;
+  }
+
+  const t = result.token;
+  console.log(`${pc.bold(t.name)} ${pc.dim(`(CSS token · ${result.group})`)}`);
+  console.log(`  ${pc.dim("Defined:")}  ${pc.cyan(`${t.file ?? "CSS"}:${t.line}`)}`);
+  console.log(`  ${pc.dim("Light:")}    ${t.lightValue ?? "-"}`);
+  console.log(`  ${pc.dim("Dark:")}     ${t.darkValue ?? "-"}`);
+  console.log(`  ${pc.dim("@theme:")}   ${t.themeMapped ? pc.green("mapped") : "no"}`);
+  if (result.docToken) {
+    console.log(
+      `  ${pc.dim("Doc:")}      ${result.docToken.file}:${result.docToken.line} (${result.docToken.lightValue ?? "listed"})`,
+    );
+  }
+  console.log(
+    `  ${pc.dim("Refs:")}     ${result.totalReferences} across ${result.references.length} file(s)`,
+  );
+  for (const ref of result.references.slice(0, 15)) {
+    const linesStr = ref.lines.slice(0, 6).join(", ");
+    const suffix = ref.lines.length > 6 ? `, +${ref.lines.length - 6}` : "";
+    console.log(`    - ${pc.cyan(ref.file)} (L${linesStr}${suffix})`);
+  }
+  if (result.references.length > 15) {
+    console.log(`    ${pc.dim(`... +${result.references.length - 15} more file(s)`)}`);
+  }
+  if (result.relatedDiagnostics.length > 0) {
+    console.log(`  ${pc.dim("Findings:")}`);
+    for (const d of result.relatedDiagnostics) {
+      console.log(`    - [${d.severity.toUpperCase()}] ${d.ruleId}: ${d.message}`);
     }
   }
 }
@@ -92,26 +258,140 @@ export function createProgram(): Command {
 
   program
     .command("init")
-    .description("Initialize .kanon/config.json and .kanon/.cache/.gitignore in a repository")
+    .description(
+      "Detect project layout, run initial health check, and initialize .kanon/ contracts",
+    )
     .option("--cwd <dir>", "Target frontend directory", ".")
-    .action((options: { cwd: string }) => {
-      const absCwd = path.resolve(options.cwd);
-      const kanonDir = path.resolve(absCwd, KANON_PATHS.dir);
-      const cacheDir = path.resolve(absCwd, KANON_PATHS.cacheDir);
-      const configPath = path.resolve(absCwd, KANON_PATHS.config);
+    .option(
+      "-y, --yes",
+      "Non-interactive defaults (write config, refresh cache, freeze baseline if findings exist)",
+      false,
+    )
+    .option("--baseline", "Write initial .kanon/baseline.json from current findings", false)
+    .option("--agents", "Inject/update the managed Kanon guardrail block in AGENTS.md", false)
+    .option("--json", "Output initialization result JSON", false)
+    .action(
+      async (options: {
+        cwd: string;
+        yes: boolean;
+        baseline: boolean;
+        agents: boolean;
+        json: boolean;
+      }) => {
+        const absCwd = path.resolve(options.cwd);
+        const configPath = path.resolve(absCwd, KANON_PATHS.config);
+        const baselinePath = path.resolve(absCwd, KANON_PATHS.baseline);
 
-      mkdirSync(cacheDir, { recursive: true });
-      writeFileSync(path.join(cacheDir, ".gitignore"), "*\n!.gitignore\n", "utf8");
+        const discovered = discoverProjectConfig(absCwd);
+        const tooling = detectProjectTooling(absCwd);
+        const configExisted = existsSync(configPath);
+        const config = configExisted ? loadConfig(absCwd) : discovered.config;
 
-      const config = loadConfig(absCwd);
-      if (!existsSync(configPath)) {
-        writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
-        console.log(`${pc.green("✓")} Created ${KANON_PATHS.config}`);
-      } else {
-        console.log(`${pc.yellow("!")} ${KANON_PATHS.config} already exists (left unchanged).`);
-      }
-      console.log(`${pc.green("✓")} Ensured ${kanonDir} and gitignored .cache/`);
-    });
+        mkdirSync(path.resolve(absCwd, KANON_PATHS.dir), { recursive: true });
+        if (!configExisted) {
+          writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+        }
+
+        const { inventory, diagnostics, contextMarkdown } = await scanRepository(absCwd, config);
+        writeCacheFiles(absCwd, inventory, contextMarkdown);
+
+        const shouldWriteBaseline =
+          options.baseline || (options.yes && !existsSync(baselinePath) && diagnostics.length > 0);
+        let baselineWrittenCount: number | undefined;
+        if (shouldWriteBaseline) {
+          const nextBaseline = createBaseline(diagnostics);
+          mkdirSync(path.dirname(baselinePath), { recursive: true });
+          writeFileSync(baselinePath, `${JSON.stringify(nextBaseline, null, 2)}\n`, "utf8");
+          baselineWrittenCount = nextBaseline.entries.length;
+        }
+
+        const agentsResult = options.agents
+          ? syncAgentsDoc(path.resolve(absCwd, "AGENTS.md"), { boundaryRoot: absCwd })
+          : undefined;
+
+        const usedPrims = inventory.primitives.filter((p) => p.usageCount > 0).length;
+        const errCount = diagnostics.filter((d) => d.severity === "error").length;
+        const warnCount = diagnostics.filter((d) => d.severity === "warn").length;
+        const advCount = diagnostics.filter((d) => d.severity === "advisory").length;
+
+        if (options.json) {
+          console.log(
+            JSON.stringify(
+              {
+                root: absCwd,
+                configCreated: !configExisted,
+                configPath: KANON_PATHS.config,
+                detectedSources: discovered.detectedSources,
+                tooling,
+                summary: {
+                  durationMs: inventory.durationMs,
+                  files: inventory.files.length,
+                  primitivesUsed: usedPrims,
+                  primitivesTotal: inventory.primitives.length,
+                  cssTokens: inventory.cssTokens.length,
+                  errors: errCount,
+                  warnings: warnCount,
+                  advisories: advCount,
+                },
+                ...(baselineWrittenCount !== undefined
+                  ? { baselineFrozen: baselineWrittenCount }
+                  : {}),
+                ...(agentsResult ? { agentsSync: agentsResult } : {}),
+              },
+              null,
+              2,
+            ),
+          );
+          return;
+        }
+
+        console.log(`${pc.bold("kanon init")} ${pc.dim(`(${inventory.durationMs}ms)`)}`);
+        console.log(
+          `  ${configExisted ? pc.yellow("!") : pc.green("✓")} ${KANON_PATHS.config} ${configExisted ? "(existing, kept unchanged)" : "(created)"}`,
+        );
+        console.log(
+          `  ${pc.green("✓")} Refreshed ${pc.cyan(KANON_PATHS.inventory)} & ${pc.cyan(KANON_PATHS.context)}`,
+        );
+
+        const sourcesLabel =
+          discovered.detectedSources.length > 0
+            ? discovered.detectedSources.join(", ")
+            : "directory conventions";
+        console.log(
+          `  ${pc.dim("Detected:")} ${sourcesLabel} · uiDir=${config.uiDir} · css=${config.cssEntry}`,
+        );
+
+        const linterNotes: string[] = [];
+        if (tooling.hasTailwindV4) linterNotes.push("Tailwind v4");
+        if (tooling.hasOxlint) linterNotes.push("oxlint");
+        if (tooling.hasShadcnLint) linterNotes.push("@shadcn/lint");
+        console.log(
+          `  ${pc.dim("Tooling:")}  ${linterNotes.length > 0 ? linterNotes.join(", ") : "none detected"}${!tooling.hasShadcnLint ? pc.dim(" (tip: pair with oxlint + @shadcn/lint for single-file class rules)") : ""}`,
+        );
+
+        console.log(
+          `  ${pc.dim("Health:")}   ${inventory.files.length} files · ${usedPrims}/${inventory.primitives.length} primitives used · ${inventory.cssTokens.length} tokens · ${pc.red(`${errCount} error(s)`)}, ${pc.yellow(`${warnCount} warn`)}, ${pc.blue(`${advCount} advisory`)}`,
+        );
+
+        if (baselineWrittenCount !== undefined) {
+          console.log(
+            `  ${pc.green("✓")} Froze ${baselineWrittenCount} existing finding(s) into ${pc.cyan(KANON_PATHS.baseline)}`,
+          );
+        } else if (diagnostics.length > 0 && !existsSync(baselinePath)) {
+          console.log(
+            `  ${pc.dim("Tip:")} Run ${pc.green("kanon check --update-baseline")} to freeze legacy debt so CI only blocks new drift.`,
+          );
+        }
+
+        if (agentsResult) {
+          console.log(`  ${pc.green("✓")} AGENTS.md guardrail block (${agentsResult.mode})`);
+        } else {
+          console.log(
+            `  ${pc.dim("Tip:")} Run ${pc.green("kanon init --agents")} to add Kanon's 6-line guardrail block to AGENTS.md.`,
+          );
+        }
+      },
+    );
 
   program
     .command("scan")
@@ -125,15 +405,7 @@ export function createProgram(): Command {
       const { inventory, diagnostics, contextMarkdown } = await scanRepository(absCwd, config);
 
       if (options.write) {
-        const cacheDir = path.resolve(absCwd, KANON_PATHS.cacheDir);
-        mkdirSync(cacheDir, { recursive: true });
-        writeFileSync(path.join(cacheDir, ".gitignore"), "*\n!.gitignore\n", "utf8");
-        writeFileSync(
-          path.resolve(absCwd, KANON_PATHS.inventory),
-          `${JSON.stringify(inventory, null, 2)}\n`,
-          "utf8",
-        );
-        writeFileSync(path.resolve(absCwd, KANON_PATHS.context), contextMarkdown, "utf8");
+        writeCacheFiles(absCwd, inventory, contextMarkdown);
       }
 
       if (options.json) {
@@ -167,6 +439,34 @@ export function createProgram(): Command {
     });
 
   program
+    .command("inspect")
+    .argument(
+      "<target>",
+      "UI primitive name/export (e.g. button, CardHeader) or CSS token (e.g. --primary)",
+    )
+    .description(
+      "Inspect a single UI primitive or CSS token on demand (exports, variants, values, references)",
+    )
+    .option("--cwd <dir>", "Target frontend directory", ".")
+    .option("--json", "Output structured inspection JSON", false)
+    .action(async (target: string, options: { cwd: string; json: boolean }) => {
+      const absCwd = path.resolve(options.cwd);
+      const config = loadConfig(absCwd);
+      const { inventory, diagnostics } = await scanRepository(absCwd, config);
+      const result = inspectTarget(inventory, diagnostics, target, config);
+
+      if (options.json) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        formatInspectResult(result);
+      }
+
+      if (result.kind === "not-found") {
+        process.exitCode = 1;
+      }
+    });
+
+  program
     .command("sync")
     .description("Sync DESIGN.md token table from CSS source of truth and refresh .kanon/.cache/")
     .option("--cwd <dir>", "Target frontend directory", ".")
@@ -188,15 +488,7 @@ export function createProgram(): Command {
       });
 
       const finalScan = docSync.updated ? await scanRepository(absCwd, config) : firstScan;
-      const cacheDir = path.resolve(absCwd, KANON_PATHS.cacheDir);
-      mkdirSync(cacheDir, { recursive: true });
-      writeFileSync(path.join(cacheDir, ".gitignore"), "*\n!.gitignore\n", "utf8");
-      writeFileSync(
-        path.resolve(absCwd, KANON_PATHS.inventory),
-        `${JSON.stringify(finalScan.inventory, null, 2)}\n`,
-        "utf8",
-      );
-      writeFileSync(path.resolve(absCwd, KANON_PATHS.context), finalScan.contextMarkdown, "utf8");
+      writeCacheFiles(absCwd, finalScan.inventory, finalScan.contextMarkdown);
 
       if (options.json) {
         console.log(
@@ -240,6 +532,10 @@ export function createProgram(): Command {
     .command("check")
     .description("Run deterministic design-system gates (read-only unless updating baseline/HTML)")
     .option("--cwd <dir>", "Target frontend directory", ".")
+    .option(
+      "--changed [base]",
+      "Only report findings affecting Git-changed files (optional base ref, e.g. origin/main)",
+    )
     .option("--update-baseline", "Freeze current findings into .kanon/baseline.json", false)
     .option("--no-baseline", "Ignore .kanon/baseline.json and report all findings")
     .option("--html <path>", "Write a self-contained HTML report to the given path")
@@ -248,12 +544,19 @@ export function createProgram(): Command {
     .action(
       async (options: {
         cwd: string;
+        changed?: boolean | string;
         updateBaseline: boolean;
         baseline: boolean;
         html?: string;
         json: boolean;
         sarif: boolean;
       }) => {
+        if (options.updateBaseline && options.changed !== undefined) {
+          throw new Error(
+            "--update-baseline cannot be combined with --changed; baselines must be generated from a full repository scan.",
+          );
+        }
+
         const absCwd = path.resolve(options.cwd);
         const config = loadConfig(absCwd);
         const { inventory, diagnostics } = await scanRepository(absCwd, config);
@@ -279,13 +582,24 @@ export function createProgram(): Command {
           }
         }
 
+        let changedInfo: ChangedFilesResult | undefined;
+        if (options.changed !== undefined) {
+          const baseRef = typeof options.changed === "string" ? options.changed : undefined;
+          changedInfo = getChangedFiles(inventory.root, baseRef);
+          activeDiagnostics = filterDiagnosticsByChangedFiles(
+            activeDiagnostics,
+            inventory,
+            changedInfo.files,
+          );
+        }
+
         if (options.html) {
           const htmlOut = path.resolve(options.html);
           mkdirSync(path.dirname(htmlOut), { recursive: true });
           const html = renderHtmlReport({
             inventory,
-            diagnostics,
-            ...(baselineDiff ? { baselineDiff } : {}),
+            diagnostics: changedInfo ? activeDiagnostics : diagnostics,
+            ...(baselineDiff && !changedInfo ? { baselineDiff } : {}),
           });
           writeFileSync(htmlOut, html, "utf8");
         }
@@ -326,28 +640,34 @@ export function createProgram(): Command {
         } else if (options.json) {
           console.log(JSON.stringify(report, null, 2));
         } else {
+          const changedTag = changedInfo
+            ? ` ${pc.cyan(`[changed: ${changedInfo.files.length} file(s)${changedInfo.baseRef ? ` vs ${changedInfo.baseRef}` : ""}]`)}`
+            : "";
+          const statusBadge =
+            errCount > 0
+              ? pc.red("FAIL")
+              : warnCount > 0
+                ? pc.yellow("PASS (with warnings)")
+                : pc.green("PASS");
+
           console.log(
-            `${pc.bold("kanon check")} ${pc.dim(`(${inventory.durationMs}ms)`)} — ${inventory.files.length} files · ${usedPrims}/${inventory.primitives.length} primitives used · ${inventory.cssTokens.length} CSS tokens`,
+            `${pc.bold("kanon check")} ${statusBadge} ${pc.dim(`(${inventory.durationMs}ms)`)}${changedTag}`,
           );
-          if (baselineDiff) {
-            console.log(
-              pc.dim(
-                `  Baseline active: ${baselineDiff.baselined.length} frozen, ${baselineDiff.resolved.length} resolved`,
-              ),
-            );
-          }
+          console.log(
+            `  ${pc.dim("Scope:")}   ${inventory.files.length} files · ${usedPrims}/${inventory.primitives.length} primitives used · ${inventory.cssTokens.length} CSS tokens`,
+          );
+          console.log(
+            `  ${pc.dim("Results:")} ${pc.red(`${errCount} error(s)`)} · ${pc.yellow(`${warnCount} warning(s)`)} · ${pc.blue(`${advCount} advisory`)}${baselineDiff ? pc.dim(` (${baselineDiff.baselined.length} baselined, ${baselineDiff.resolved.length} resolved)`) : ""}`,
+          );
 
           if (activeDiagnostics.length === 0) {
-            console.log(pc.green("✓ No active Kanon findings."));
+            console.log(`  ${pc.green("✓")} No active Kanon findings.`);
           } else {
             formatDiagnostics(activeDiagnostics);
-            console.log(
-              `\nSummary: ${pc.red(`${errCount} error(s)`)}, ${pc.yellow(`${warnCount} warning(s)`)}, ${pc.blue(`${advCount} advisory`)}`,
-            );
           }
 
           if (options.html) {
-            console.log(pc.dim(`  HTML report written to ${path.resolve(options.html)}`));
+            console.log(pc.dim(`\n  HTML report written to ${path.resolve(options.html)}`));
           }
         }
 
@@ -356,6 +676,15 @@ export function createProgram(): Command {
         }
       },
     );
+
+  const origParseAsync = program.parseAsync.bind(program);
+  program.parseAsync = (
+    argv?: readonly string[],
+    parseOptions?: Parameters<Command["parseAsync"]>[1],
+  ) => {
+    const normalized = argv ? normalizeInspectArgv(argv) : normalizeInspectArgv(process.argv);
+    return origParseAsync(normalized, parseOptions);
+  };
 
   return program;
 }
