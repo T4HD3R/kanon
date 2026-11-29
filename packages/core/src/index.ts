@@ -54,6 +54,34 @@ export const DiagnosticFixSchema = z.object({
 });
 export type DiagnosticFix = z.infer<typeof DiagnosticFixSchema>;
 
+export const ComponentsJsonSchema = z
+  .object({
+    tailwind: z
+      .object({
+        css: z.string().optional(),
+      })
+      .optional(),
+    aliases: z
+      .object({
+        ui: z.string().optional(),
+        components: z.string().optional(),
+      })
+      .optional(),
+  })
+  .loose();
+
+export const TsconfigJsonSchema = z
+  .object({
+    extends: z.union([z.string(), z.array(z.string())]).optional(),
+    compilerOptions: z
+      .object({
+        baseUrl: z.string().optional(),
+        paths: z.record(z.string(), z.array(z.string())).optional(),
+      })
+      .optional(),
+  })
+  .loose();
+
 export const KanonConfigSchema = z.object({
   $schema: z.string().optional(),
   version: z.literal(1).default(1),

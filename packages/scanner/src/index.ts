@@ -17,7 +17,7 @@ import { loadPathAliases } from "./config-discovery.js";
 import { renderContextMarkdown } from "./context-renderer.js";
 import { scanCssGraph } from "./css-scanner.js";
 import { scanDesignDoc } from "./doc-scanner.js";
-import { hasManagedTokenBlock } from "./doc-sync.js";
+import { getManagedTokenBlockLineRange } from "./doc-sync.js";
 
 export { applyBaseline, type BaselineDiff, createBaseline } from "./baseline.js";
 export { evaluateRules } from "./check.js";
@@ -59,9 +59,9 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
   const docAbsPath = path.resolve(rootDir, config.designDoc);
   const hasDoc = existsSync(docAbsPath);
   const docTokens = hasDoc ? scanDesignDoc(docAbsPath, config.designDoc) : [];
-  const hasManagedDocBlock = hasDoc
-    ? hasManagedTokenBlock(readFileSync(docAbsPath, "utf8"))
-    : false;
+  const managedDocBlockRange = hasDoc
+    ? getManagedTokenBlockLineRange(readFileSync(docAbsPath, "utf8"))
+    : undefined;
 
   // 3. Scan installed UI primitives via tinyglobby + oxc-parser (excluding barrel index.* files)
   const primitivePaths = existsSync(uiDirAbs)
@@ -209,12 +209,16 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
 
   const durationMs = Math.round((performance.now() - start) * 10) / 10;
 
+  const effectiveCssEntry = cssResult.cssFiles.includes(config.cssEntry)
+    ? config.cssEntry
+    : (cssResult.cssFiles[0] ?? config.cssEntry);
+
   const inventory: Inventory = {
     version: 1,
     scannedAt: new Date().toISOString(),
     root: rootDir,
     durationMs,
-    ...(hasCss ? { cssEntry: config.cssEntry, cssFiles: cssResult.cssFiles } : {}),
+    ...(hasCss ? { cssEntry: effectiveCssEntry, cssFiles: cssResult.cssFiles } : {}),
     ...(hasDoc ? { designDoc: config.designDoc } : {}),
     primitives,
     cssTokens: cssResult.tokens,
@@ -227,7 +231,7 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
 
   const diagnostics = evaluateRules(inventory, config, {
     definedTokens,
-    hasManagedDocBlock,
+    ...(managedDocBlockRange ? { managedDocBlockRange } : {}),
     ignoredShadowClasses,
     ignoredGodViewFiles,
     ignoredStateSoupFiles,

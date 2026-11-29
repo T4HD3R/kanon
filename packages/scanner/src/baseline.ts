@@ -9,12 +9,16 @@ export interface BaselineDiff {
   resolved: BaselineEntry[];
 }
 
-const COUNT_TRACKED_RULES = new Set(["kanon/repeated-arbitrary-value", "kanon/shadow-ui"]);
+const COUNT_TRACKED_RULES = new Set([
+  "kanon/undefined-token",
+  "kanon/repeated-arbitrary-value",
+  "kanon/shadow-ui",
+]);
 
 /**
  * Builds a deterministic, regression-aware Baseline snapshot from current diagnostics.
  * - Merged item rules (e.g. `kanon/token-drift`) store exact frozen `items`.
- * - Count-based rules (`kanon/repeated-arbitrary-value`, `kanon/shadow-ui`) store high-water `count`.
+ * - Count-based rules (`kanon/undefined-token`, `kanon/repeated-arbitrary-value`, `kanon/shadow-ui`) store high-water `count`.
  */
 export function createBaseline(diagnostics: readonly Diagnostic[]): Baseline {
   const unique = new Map<string, BaselineEntry>();
@@ -67,11 +71,27 @@ export function applyBaseline(
     // 1. Item-tracked merged diagnostics (e.g. token-drift): any newly drifted item is a regression
     if (entry.items && d.items) {
       const frozenItems = new Set(entry.items);
-      const newItems = d.items.filter((item) => !frozenItems.has(item));
+      const newIndices: number[] = [];
+      const newItems: string[] = [];
+      for (let i = 0; i < d.items.length; i += 1) {
+        const item = d.items[i];
+        if (item !== undefined && !frozenItems.has(item)) {
+          newItems.push(item);
+          newIndices.push(i);
+        }
+      }
       if (newItems.length > 0) {
+        const alignedLocations =
+          d.locations && d.locations.length === d.items.length
+            ? newIndices
+                .map((idx) => d.locations?.[idx])
+                .filter((loc): loc is NonNullable<typeof loc> => loc !== undefined)
+            : d.locations;
         active.push({
           ...d,
+          line: alignedLocations?.[0]?.line ?? d.line,
           items: newItems,
+          ...(alignedLocations ? { locations: alignedLocations } : {}),
           message: `New regression beyond baseline (${newItems.join(", ")}): ${d.message}`,
         });
       } else {

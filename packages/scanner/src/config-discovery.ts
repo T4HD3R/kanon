@@ -1,6 +1,11 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
-import { type KanonConfig, KanonConfigSchema } from "@kanon/core";
+import {
+  ComponentsJsonSchema,
+  type KanonConfig,
+  KanonConfigSchema,
+  TsconfigJsonSchema,
+} from "@kanon/core";
 
 export interface PathAliasMapping {
   /** Prefix before optional `*` (e.g. `@/` for `@/*`, or `@acme/ui` for exact match). */
@@ -49,12 +54,25 @@ function isExistingDir(absPath: string): boolean {
   }
 }
 
+function isExistingFile(absPath: string): boolean {
+  try {
+    return statSync(absPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isWithinDirectory(rootDir: string, candidateAbs: string): boolean {
+  const rel = path.relative(path.resolve(rootDir), path.resolve(candidateAbs));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 /**
  * Strips single-line comments, block comments, and trailing commas from JSONC (e.g. tsconfig.json)
- * while preserving string literals intact.
+ * in a string-aware pass so string literals containing `//`, `/*`, `,}`, or `,]` are never mutated.
  */
 function stripJsonc(raw: string): string {
-  let out = "";
+  let noComments = "";
   let inString = false;
   let escape = false;
   let i = 0;
@@ -64,7 +82,7 @@ function stripJsonc(raw: string): string {
     const next = raw[i + 1] ?? "";
 
     if (inString) {
-      out += ch;
+      noComments += ch;
       if (escape) {
         escape = false;
       } else if (ch === "\\") {
@@ -78,7 +96,7 @@ function stripJsonc(raw: string): string {
 
     if (ch === '"') {
       inString = true;
-      out += ch;
+      noComments += ch;
       i += 1;
       continue;
     }
@@ -100,35 +118,76 @@ function stripJsonc(raw: string): string {
       continue;
     }
 
-    out += ch;
+    noComments += ch;
     i += 1;
   }
 
-  // Remove trailing commas before `}` or `]` outside strings
-  return out.replace(/,(\s*[}\]])/g, "$1");
+  // Second string-aware pass: drop trailing commas only outside quoted strings
+  let out = "";
+  inString = false;
+  escape = false;
+  for (let j = 0; j < noComments.length; j += 1) {
+    const ch = noComments[j] ?? "";
+    if (inString) {
+      out += ch;
+      if (escape) {
+        escape = false;
+      } else if (ch === "\\") {
+        escape = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+
+    if (ch === ",") {
+      let lookahead = j + 1;
+      while (lookahead < noComments.length && /\s/.test(noComments[lookahead] ?? "")) {
+        lookahead += 1;
+      }
+      const nextSig = noComments[lookahead];
+      if (nextSig === "}" || nextSig === "]") {
+        continue;
+      }
+    }
+
+    out += ch;
+  }
+
+  return out;
 }
 
-function parseJsoncFile(absPath: string): Record<string, unknown> | undefined {
-  if (!existsSync(absPath)) {
+function parseJsoncFile<T>(
+  absPath: string,
+  schema: { parse: (input: unknown) => T },
+): T | undefined {
+  if (!isExistingFile(absPath)) {
     return undefined;
   }
+  const raw = readFileSync(absPath, "utf8");
+  let parsed: unknown;
   try {
-    const raw = readFileSync(absPath, "utf8");
-    const parsed: unknown = JSON.parse(stripJsonc(raw));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    return undefined;
+    parsed = JSON.parse(stripJsonc(raw));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to parse ${path.basename(absPath)} at ${absPath}: ${msg}`, {
+      cause: err,
+    });
   }
-  return undefined;
+  return schema.parse(parsed);
 }
 
 function readTsconfigAliases(rootDir: string, tsconfigPath: string, depth = 0): PathAliasMapping[] {
-  if (depth > 3 || !existsSync(tsconfigPath)) {
+  if (depth > 3 || !isExistingFile(tsconfigPath)) {
     return [];
   }
-  const parsed = parseJsoncFile(tsconfigPath);
+  const parsed = parseJsoncFile(tsconfigPath, TsconfigJsonSchema);
   if (!parsed) {
     return [];
   }
@@ -136,48 +195,42 @@ function readTsconfigAliases(rootDir: string, tsconfigPath: string, depth = 0): 
   const tsconfigDir = path.dirname(tsconfigPath);
   const aliases: PathAliasMapping[] = [];
 
-  const compilerOptions = parsed["compilerOptions"];
-  if (compilerOptions && typeof compilerOptions === "object" && !Array.isArray(compilerOptions)) {
-    const opts = compilerOptions as Record<string, unknown>;
-    const baseUrlRaw = typeof opts["baseUrl"] === "string" ? opts["baseUrl"] : ".";
-    const baseDir = path.resolve(tsconfigDir, baseUrlRaw);
-    const pathsObj = opts["paths"];
-
-    if (pathsObj && typeof pathsObj === "object" && !Array.isArray(pathsObj)) {
-      for (const [aliasKey, targetList] of Object.entries(pathsObj as Record<string, unknown>)) {
-        if (!Array.isArray(targetList)) {
-          continue;
-        }
-        const wildcard = aliasKey.endsWith("*");
-        const prefix = wildcard ? aliasKey.slice(0, -1) : aliasKey;
-        const targets: string[] = [];
-        for (const item of targetList) {
-          if (typeof item !== "string") {
-            continue;
-          }
-          const cleaned = item.endsWith("*") ? item.slice(0, -1) : item;
-          const absTarget = path.resolve(baseDir, cleaned);
-          const relTarget = toPosix(path.relative(rootDir, absTarget));
-          targets.push(relTarget || ".");
-        }
-        if (targets.length > 0) {
-          aliases.push({ prefix, wildcard, targets });
-        }
+  if (parsed.compilerOptions?.paths) {
+    const baseDir = path.resolve(tsconfigDir, parsed.compilerOptions.baseUrl ?? ".");
+    for (const [aliasKey, targetList] of Object.entries(parsed.compilerOptions.paths)) {
+      const wildcard = aliasKey.endsWith("*");
+      const prefix = wildcard ? aliasKey.slice(0, -1) : aliasKey;
+      const targets: string[] = [];
+      for (const item of targetList) {
+        const cleaned = item.endsWith("*") ? item.slice(0, -1) : item;
+        const absTarget = path.resolve(baseDir, cleaned);
+        const relTarget = toPosix(path.relative(rootDir, absTarget));
+        targets.push(relTarget || ".");
+      }
+      if (targets.length > 0) {
+        aliases.push({ prefix, wildcard, targets });
       }
     }
   }
 
-  const extendsRaw = parsed["extends"];
-  if (
-    typeof extendsRaw === "string" &&
-    (extendsRaw.startsWith(".") || extendsRaw.startsWith("/"))
-  ) {
+  const extendsEntries =
+    typeof parsed.extends === "string"
+      ? [parsed.extends]
+      : Array.isArray(parsed.extends)
+        ? parsed.extends
+        : [];
+  const seen = new Set(aliases.map((a) => `${a.prefix}:${a.wildcard}`));
+
+  for (const extendsRaw of extendsEntries) {
+    // Only follow relative extends paths; reject absolute filesystem paths
+    if (!extendsRaw.startsWith(".")) {
+      continue;
+    }
     const candidate = path.resolve(
       tsconfigDir,
       extendsRaw.endsWith(".json") ? extendsRaw : `${extendsRaw}.json`,
     );
     const parentAliases = readTsconfigAliases(rootDir, candidate, depth + 1);
-    const seen = new Set(aliases.map((a) => `${a.prefix}:${a.wildcard}`));
     for (const parent of parentAliases) {
       const key = `${parent.prefix}:${parent.wildcard}`;
       if (!seen.has(key)) {
@@ -258,6 +311,13 @@ function resolveAliasToExistingDir(
     if (isExistingDir(abs)) {
       return toPosix(path.relative(rootDir, abs));
     }
+    // Support exact barrel-file aliases like `"@acme/ui": ["../../packages/ui/src/index.ts"]`
+    if (isExistingFile(abs)) {
+      const parentDir = path.dirname(abs);
+      if (isExistingDir(parentDir)) {
+        return toPosix(path.relative(rootDir, parentDir));
+      }
+    }
   }
   return undefined;
 }
@@ -302,42 +362,34 @@ export function discoverProjectConfig(cwd: string): DiscoveredProjectConfig {
 
   // 1. Official shadcn/ui components.json
   const componentsJsonPath = path.resolve(rootDir, "components.json");
-  const componentsJson = parseJsoncFile(componentsJsonPath);
+  const componentsJson = parseJsoncFile(componentsJsonPath, ComponentsJsonSchema);
   if (componentsJson) {
     detectedSources.push("components.json");
 
-    const tailwind = componentsJson["tailwind"];
-    if (tailwind && typeof tailwind === "object" && !Array.isArray(tailwind)) {
-      const cssRaw = (tailwind as Record<string, unknown>)["css"];
-      if (typeof cssRaw === "string" && cssRaw.trim().length > 0) {
-        const cleanedCss = toPosix(cssRaw.trim().replace(/^\.\//, ""));
-        if (existsSync(path.resolve(rootDir, cleanedCss))) {
-          detectedCss = cleanedCss;
-        }
+    const cssRaw = componentsJson.tailwind?.css?.trim();
+    if (cssRaw && cssRaw.length > 0 && !path.isAbsolute(cssRaw)) {
+      const cleanedCss = toPosix(cssRaw.replace(/^\.\//, ""));
+      const cssAbs = path.resolve(rootDir, cleanedCss);
+      if (isWithinDirectory(rootDir, cssAbs) && isExistingFile(cssAbs)) {
+        detectedCss = cleanedCss;
       }
     }
 
-    const aliases = componentsJson["aliases"];
-    if (aliases && typeof aliases === "object" && !Array.isArray(aliases)) {
-      const aliasObj = aliases as Record<string, unknown>;
-      const uiAlias = typeof aliasObj["ui"] === "string" ? aliasObj["ui"].trim() : undefined;
-      const compAlias =
-        typeof aliasObj["components"] === "string" ? aliasObj["components"].trim() : undefined;
-
-      const primaryUiAlias = uiAlias ?? (compAlias ? `${toPosix(compAlias)}/ui` : undefined);
-      if (primaryUiAlias) {
-        uiImportAliases.add(toPosix(primaryUiAlias));
-        const resolvedDir = resolveAliasToExistingDir(rootDir, primaryUiAlias, pathAliases);
-        if (resolvedDir) {
-          detectedUiDir = resolvedDir;
-        }
+    const uiAlias = componentsJson.aliases?.ui?.trim();
+    const compAlias = componentsJson.aliases?.components?.trim();
+    const primaryUiAlias = uiAlias ?? (compAlias ? `${toPosix(compAlias)}/ui` : undefined);
+    if (primaryUiAlias) {
+      uiImportAliases.add(toPosix(primaryUiAlias));
+      const resolvedDir = resolveAliasToExistingDir(rootDir, primaryUiAlias, pathAliases);
+      if (resolvedDir) {
+        detectedUiDir = resolvedDir;
       }
     }
   }
 
   // 2. Fallback directory & file probing
   if (!detectedCss) {
-    detectedCss = CSS_CANDIDATES.find((c) => existsSync(path.resolve(rootDir, c)));
+    detectedCss = CSS_CANDIDATES.find((c) => isExistingFile(path.resolve(rootDir, c)));
   }
 
   if (!detectedUiDir) {
@@ -352,8 +404,9 @@ export function discoverProjectConfig(cwd: string): DiscoveredProjectConfig {
       }
       for (const target of mapping.targets) {
         const direct = path.resolve(rootDir, target);
-        const nestedUi = path.resolve(direct, "components/ui");
-        const nestedComps = path.resolve(direct, "components");
+        const directDir = isExistingFile(direct) ? path.dirname(direct) : direct;
+        const nestedUi = path.resolve(directDir, "components/ui");
+        const nestedComps = path.resolve(directDir, "components");
         if (isExistingDir(nestedUi)) {
           detectedUiDir = toPosix(path.relative(rootDir, nestedUi));
           uiImportAliases.add(toPosix(mapping.prefix));
@@ -364,8 +417,8 @@ export function discoverProjectConfig(cwd: string): DiscoveredProjectConfig {
           uiImportAliases.add(toPosix(mapping.prefix));
           break;
         }
-        if (isExistingDir(direct)) {
-          detectedUiDir = toPosix(path.relative(rootDir, direct));
+        if (isExistingDir(directDir)) {
+          detectedUiDir = toPosix(path.relative(rootDir, directDir));
           uiImportAliases.add(toPosix(mapping.prefix));
           break;
         }

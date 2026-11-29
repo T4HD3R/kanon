@@ -400,15 +400,36 @@ function collectClassTokensFromAstNode(
     return;
   }
 
-  if (type === "LogicalExpression" || type === "BinaryExpression") {
+  if (
+    type === "TSAsExpression" ||
+    type === "TSSatisfiesExpression" ||
+    type === "TSNonNullExpression" ||
+    type === "ParenthesizedExpression"
+  ) {
     collectClassTokensFromAstNode(
-      ast["left"],
+      ast["expression"],
       lineStarts,
       ignores,
       seenKeys,
       out,
       objectKeysAreClasses,
     );
+    return;
+  }
+
+  if (type === "LogicalExpression") {
+    const operator = ast["operator"];
+    // In `cond && "cf-panel"`, `left` is a boolean condition, not a class list
+    if (operator !== "&&") {
+      collectClassTokensFromAstNode(
+        ast["left"],
+        lineStarts,
+        ignores,
+        seenKeys,
+        out,
+        objectKeysAreClasses,
+      );
+    }
     collectClassTokensFromAstNode(
       ast["right"],
       lineStarts,
@@ -417,6 +438,29 @@ function collectClassTokensFromAstNode(
       out,
       objectKeysAreClasses,
     );
+    return;
+  }
+
+  if (type === "BinaryExpression") {
+    // Only string concatenation (`+`) produces class names; comparisons like `status === "panel"` do not
+    if (ast["operator"] === "+") {
+      collectClassTokensFromAstNode(
+        ast["left"],
+        lineStarts,
+        ignores,
+        seenKeys,
+        out,
+        objectKeysAreClasses,
+      );
+      collectClassTokensFromAstNode(
+        ast["right"],
+        lineStarts,
+        ignores,
+        seenKeys,
+        out,
+        objectKeysAreClasses,
+      );
+    }
     return;
   }
 
@@ -523,7 +567,10 @@ function resolveUiPrimitivesFromImport(
     if (!alias) {
       continue;
     }
-    if (normSpec === alias || normSpec === `${alias}/index`) {
+    const escapedAlias = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const isAliasBarrel =
+      normSpec === alias || new RegExp(`^${escapedAlias}/index(?:\\.[tj]sx?)?$`).test(normSpec);
+    if (isAliasBarrel) {
       for (const name of importedNames) {
         const prim = ctx.exportToPrimitive.get(name);
         if (prim) {
@@ -568,7 +615,7 @@ function resolveUiPrimitivesFromImport(
   // 4. Fallback suffix match (when tsconfig/components.json are absent)
   const tail = ctx.uiDirNorm.replace(/^src\//, "");
   const escapedTail = tail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const barrelRegex = new RegExp(`(?:^|/)${escapedTail}(?:/index)?$`);
+  const barrelRegex = new RegExp(`(?:^|/)${escapedTail}(?:/index(?:\\.[tj]sx?)?)?$`);
   if (barrelRegex.test(normSpec)) {
     for (const name of importedNames) {
       const prim = ctx.exportToPrimitive.get(name);
@@ -579,13 +626,11 @@ function resolveUiPrimitivesFromImport(
     return [...found];
   }
 
-  const subPatterns = [new RegExp(`(?:^|/)${escapedTail}/([^/.]+)`), /(?:^|\/)ui\/([^/.]+)/];
-  for (const pattern of subPatterns) {
-    const match = normSpec.match(pattern);
-    const prim = match?.[1];
-    if (prim && ctx.knownPrimitives.has(prim)) {
-      found.add(prim);
-    }
+  const subPattern = new RegExp(`(?:^|/)${escapedTail}/([^/]+)$`);
+  const match = normSpec.match(subPattern);
+  const prim = match?.[1] ? stripExt(match[1]) : undefined;
+  if (prim && ctx.knownPrimitives.has(prim)) {
+    found.add(prim);
   }
 
   return [...found];
@@ -601,6 +646,37 @@ function collectStaticImportNames(
     }
   }
   return names;
+}
+
+function stripHtmlCommentsPreservingLines(markup: string): string {
+  return markup.replace(/<!--[\s\S]*?-->/g, (match) => match.replace(/[^\n]/g, " "));
+}
+
+function recordReExportedUiPrimitives(
+  parsed: ReturnType<typeof parseSync>,
+  absPath: string,
+  ctx: UiImportContext,
+  uiImports: Set<string>,
+): void {
+  for (const exp of parsed.module.staticExports) {
+    const byModule = new Map<string, string[]>();
+    for (const entry of exp.entries) {
+      const req = entry.moduleRequest?.value;
+      if (!req) {
+        continue;
+      }
+      const list = byModule.get(req) ?? [];
+      if (entry.importName.name) {
+        list.push(entry.importName.name);
+      }
+      byModule.set(req, list);
+    }
+    for (const [spec, names] of byModule) {
+      for (const prim of resolveUiPrimitivesFromImport(spec, names, absPath, ctx)) {
+        uiImports.add(prim);
+      }
+    }
+  }
 }
 
 /**
@@ -623,6 +699,7 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
   let inlineStyleCount = 0;
   const classTokens: LocatedMatch[] = [];
   const seenClassKeys = new Set<string>();
+  let cleanedForArb: string;
 
   const recordRawTag = (tag: string, offset: number) => {
     if (!RAW_INTERACTIVE_TAGS.has(tag)) {
@@ -653,16 +730,22 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
           uiImports.add(prim);
         }
       }
+      recordReExportedUiPrimitives(parsed, absPath, ctx, uiImports);
     }
-    for (const match of template.matchAll(/<(button|input|select|textarea|table)\b/g)) {
+    const cleanedTemplate = stripHtmlCommentsPreservingLines(
+      stripCommentsPreservingLines(template, false),
+    );
+    for (const match of cleanedTemplate.matchAll(/<(button|input|select|textarea|table)\b/g)) {
       if (match[1]) {
         recordRawTag(match[1], templateOffset + (match.index ?? 0));
       }
     }
-    inlineStyleCount = [...template.matchAll(/\bstyle\s*=\s*["'{]/g)].length;
+    inlineStyleCount = [...cleanedTemplate.matchAll(/\bstyle\s*=\s*["'{]/g)].length;
     classTokens.push(
-      ...extractClassTokensFromMarkup(template, templateOffset, lineStarts, ignores),
+      ...extractClassTokensFromMarkup(cleanedTemplate, templateOffset, lineStarts, ignores),
     );
+    const cleanedFrontmatter = stripCommentsPreservingLines(source.slice(0, templateOffset), true);
+    cleanedForArb = `${cleanedFrontmatter}${cleanedTemplate}`;
   } else {
     const parsed = parseSync(absPath, source);
     for (const imp of parsed.module.staticImports) {
@@ -676,6 +759,7 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
         uiImports.add(prim);
       }
     }
+    recordReExportedUiPrimitives(parsed, absPath, ctx, uiImports);
 
     const visitor = new Visitor({
       CallExpression(node) {
@@ -724,9 +808,9 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
       },
     });
     visitor.visit(parsed.program);
+    cleanedForArb = stripCommentsPreservingLines(source, true);
   }
 
-  const cleanedForArb = stripCommentsPreservingLines(source, !isAstro);
   const arbitraryValues: LocatedMatch[] = [];
   for (const match of cleanedForArb.matchAll(ARBITRARY_TW_REGEX)) {
     const line = offsetToLine(lineStarts, match.index ?? 0);
@@ -754,7 +838,9 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
     classTokens,
     tokenReferences: extractSourceTokenReferences(source, relPath, lineStarts, ignores),
     definedInlineTokens: extractInlineTokenAssignments(source),
-    ignoredGodView: isRuleIgnoredAtLine(ignores, 1, "kanon/god-view"),
+    ignoredGodView:
+      isRuleIgnoredAtLine(ignores, 1, "kanon/god-view") ||
+      isRuleIgnoredAtLine(ignores, 2, "kanon/god-view"),
     ignoredStateSoup:
       firstUseStateLine !== undefined &&
       isRuleIgnoredAtLine(ignores, firstUseStateLine, "kanon/state-soup"),

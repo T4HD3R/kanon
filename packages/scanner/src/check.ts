@@ -77,8 +77,8 @@ function isKnownExternalToken(token: string, userAllowlist: readonly string[]): 
 export interface EvaluateOptions {
   /** Superset of tokens declared in CSS and inline assignments across the repository. */
   definedTokens: ReadonlySet<string>;
-  /** Whether config.designDoc contains managed `<!-- kanon:tokens:start/end -->` markers. */
-  hasManagedDocBlock?: boolean;
+  /** Line range of managed `<!-- kanon:tokens:start/end -->` block in config.designDoc, if present. */
+  managedDocBlockRange?: { startLine: number; endLine: number };
   /** Custom CSS classes explicitly suppressed via inline `kanon-ignore kanon/shadow-ui`. */
   ignoredShadowClasses?: ReadonlySet<string>;
   /** Files explicitly suppressed for `kanon/god-view` at line 1. */
@@ -110,21 +110,27 @@ export function evaluateRules(
     const cssTokenByName = new Map(inventory.cssTokens.map((t) => [t.name, t]));
     const missingNames: string[] = [];
     const driftedNames: string[] = [];
-    const driftLocations: SourceLocation[] = [];
+    const driftEntries: Array<{ name: string; location: SourceLocation }> = [];
     const docFile = inventory.docTokens[0]?.file ?? config.designDoc;
 
     for (const docToken of inventory.docTokens) {
       const cssToken = cssTokenByName.get(docToken.name);
       if (!cssToken) {
         missingNames.push(docToken.name);
-        driftLocations.push({ file: docToken.file, line: docToken.line });
+        driftEntries.push({
+          name: docToken.name,
+          location: { file: docToken.file, line: docToken.line },
+        });
       } else if (
         docToken.lightValue &&
         cssToken.lightValue &&
         docToken.lightValue !== cssToken.lightValue
       ) {
         driftedNames.push(docToken.name);
-        driftLocations.push({ file: docToken.file, line: docToken.line });
+        driftEntries.push({
+          name: docToken.name,
+          location: { file: docToken.file, line: docToken.line },
+        });
       }
     }
 
@@ -140,9 +146,20 @@ export function evaluateRules(
         parts.push(`${driftedNames.length} value drift(s) (${preview}${suffix})`);
       }
 
-      const allDriftedItems = [...new Set([...missingNames, ...driftedNames])].toSorted();
-      const canAutoFixCompletely =
-        Boolean(options?.hasManagedDocBlock) || missingNames.length === 0;
+      // Keep `items` and `locations` strictly 1-to-1 aligned so watermark baseline regression points to exact new lines
+      const allDriftedItems = driftEntries.map((entry) => entry.name);
+      const driftLocations = driftEntries.map((entry) => entry.location);
+      const blockRange = options?.managedDocBlockRange;
+      const missingSet = new Set(missingNames);
+      const allMissingInsideManagedBlock =
+        blockRange !== undefined &&
+        driftEntries.every(
+          (entry) =>
+            !missingSet.has(entry.name) ||
+            (entry.location.line > blockRange.startLine &&
+              entry.location.line < blockRange.endLine),
+        );
+      const canAutoFixCompletely = allMissingInsideManagedBlock || missingNames.length === 0;
       const cssLabel = inventory.cssEntry ?? config.cssEntry;
 
       diagnostics.push({

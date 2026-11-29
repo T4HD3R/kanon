@@ -184,6 +184,7 @@ export function createProgram(): Command {
       const docAbsPath = path.resolve(absCwd, config.root, config.designDoc);
       const docSync = syncDesignDoc(docAbsPath, firstScan.inventory.cssTokens, {
         initBlock: options.initBlock,
+        boundaryRoot: absCwd,
       });
 
       const finalScan = docSync.updated ? await scanRepository(absCwd, config) : firstScan;

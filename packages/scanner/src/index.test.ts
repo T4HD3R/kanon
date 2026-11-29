@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CHECK_REPORT_SCHEMA_VERSION, CheckReportSchema, KanonConfigSchema } from "@kanon/core";
@@ -368,12 +368,94 @@ describe("@kanon/scanner", () => {
     expect(before.diagnostics[0]?.fix?.kind).toBe("command");
     expect(before.diagnostics[0]?.fix?.command).toBe("kanon sync");
 
-    const syncRes = syncDesignDoc(path.join(repo, "DESIGN.md"), before.inventory.cssTokens);
+    const syncRes = syncDesignDoc(path.join(repo, "DESIGN.md"), before.inventory.cssTokens, {
+      boundaryRoot: repo,
+    });
     expect(syncRes.mode).toBe("managed-block");
     expect(syncRes.updated).toBe(true);
 
+    // Dark oklch value must be raw CSS text, never LightningCSS AST JSON
+    const syncedDoc = readFileSync(path.join(repo, "DESIGN.md"), "utf8");
+    expect(syncedDoc).toContain("`oklch(0.75 0.15 40)`");
+    expect(syncedDoc).not.toContain('"type":"oklch"');
+
+    // Second sync when already up to date reports updatedCount: 0
+    const repeatSync = syncDesignDoc(path.join(repo, "DESIGN.md"), before.inventory.cssTokens, {
+      boundaryRoot: repo,
+    });
+    expect(repeatSync.updated).toBe(false);
+    expect(repeatSync.updatedCount).toBe(0);
+
     const after = await scanRepository(repo, config);
     expect(after.diagnostics).toEqual([]);
+  });
+
+  it("blocks path traversal in syncDesignDoc, handles nested :root/.dark and JSONC strings, and rejects empty block-comment reasons", async () => {
+    const repo = createFixtureRepo({
+      "tsconfig.json": `{
+        "compilerOptions": {
+          "paths": { "@/*": ["./src/*"], },
+          "note": "keep ,} and ,] inside strings intact",
+        },
+      }`,
+      "src/styles/global.css": [
+        '@import "/etc/hosts";',
+        '@import "./tokens";',
+        ":root, :host {",
+        "  --bg: oklch(0.98 0.002 75);",
+        "  &.dark { --bg: oklch(0.14 0.01 75); }",
+        "  --primary: oklch(0.615 0.195 40)",
+        "}",
+        "@theme inline { --color-missing: var(--never-declared); }",
+      ].join("\n"),
+      // Directory named `tokens/` alongside `tokens.css` must NOT trigger EISDIR
+      "src/styles/tokens/README.md": "dir",
+      "src/styles/tokens.css": ":root { --surface: #fafafa; }",
+      "src/components/ui/button.tsx": "export function Button() { return null; }",
+      "src/components/reexport.ts": 'export { Button } from "@/components/ui/button";',
+      "src/views/Edge.tsx": [
+        "import { cn } from '@/lib/utils';",
+        "export function Edge({ status }: { status: string }) {",
+        "  const c = cn(status === 'cf-panel' && ('ok' as string));",
+        "  return (",
+        "    <div className={c}>",
+        "      {/* kanon-ignore-next-line kanon/shadow-ui -- */}",
+        "      <button type='button'>Empty reason must still fail</button>",
+        "    </div>",
+        "  );",
+        "}",
+      ].join("\n"),
+    });
+
+    const discovered = discoverProjectConfig(repo);
+    const result = await scanRepository(repo, discovered.config);
+
+    // Path traversal write outside repo must throw
+    expect(() =>
+      syncDesignDoc(path.resolve(repo, "../outside.md"), result.inventory.cssTokens, {
+        initBlock: true,
+        boundaryRoot: repo,
+      }),
+    ).toThrow(/outside repository boundary/i);
+
+    // Nested &.dark inside :root did not corrupt lightValue, and final prop without semicolon parsed cleanly
+    const bgToken = result.inventory.cssTokens.find((t) => t.name === "--bg");
+    expect(bgToken?.lightValue).toBe("oklch(0.98 0.002 75)");
+    expect(bgToken?.darkValue).toBe("oklch(0.14 0.01 75)");
+    expect(result.inventory.cssTokens.find((t) => t.name === "--primary")?.lightValue).toBe(
+      "oklch(0.615 0.195 40)",
+    );
+    // Ghost token from @theme var(--never-declared) must NOT be created in cssTokens
+    expect(result.inventory.cssTokens.find((t) => t.name === "--never-declared")).toBeUndefined();
+
+    // Re-exported Button counts as used
+    expect(result.inventory.primitives.find((p) => p.name === "button")?.usageCount).toBe(1);
+
+    // Empty reason `{/* kanon-ignore-next-line kanon/shadow-ui -- */}` must NOT suppress <button>
+    const rawButton = result.diagnostics.find(
+      (d) => d.fingerprint === "kanon/shadow-ui::src/views/Edge.tsx::<button>",
+    );
+    expect(rawButton?.locations).toEqual([{ file: "src/views/Edge.tsx", line: 7 }]);
   });
 
   it("syncs drifted inline rows without markers and reports missing tokens without deleting prose", async () => {
