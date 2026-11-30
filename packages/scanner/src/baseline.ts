@@ -1,4 +1,4 @@
-import type { Baseline, BaselineEntry, Diagnostic } from "@kanon/core";
+import type { Baseline, BaselineEntry, Diagnostic } from "@kanon-ui/core";
 
 export interface BaselineDiff {
   /** Diagnostics not present in baseline or regressed beyond baselined watermark. */

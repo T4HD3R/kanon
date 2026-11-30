@@ -6,7 +6,7 @@ import type {
   KanonConfig,
   PrimitiveRecord,
   TokenReferenceRecord,
-} from "@kanon/core";
+} from "@kanon-ui/core";
 import {
   classifyTokenGroup,
   resolvePrimitiveImportPath,
