@@ -1,5 +1,5 @@
 #!/usr/bin/env node
 import process from "node:process";
-import { createProgram } from "./index.js";
+import { runCli } from "./index.js";
 
-await createProgram().parseAsync(process.argv);
+await runCli(process.argv);

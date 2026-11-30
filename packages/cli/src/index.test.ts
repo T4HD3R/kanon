@@ -3,9 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
-import { CheckReportSchema, KANON_PATHS } from "@kanon-ui/core";
+import { CheckReportSchema, ErrorReportSchema, KANON_PATHS } from "@kanon-ui/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createProgram, getCliVersion } from "./index.js";
+import { createProgram, getCliVersion, runCli } from "./index.js";
 
 const tempDirs: string[] = [];
 
@@ -65,7 +65,10 @@ describe("kanon cli", () => {
         "--changed",
         "--update-baseline",
         "--no-baseline",
+        "--fail-on-regression",
+        "--allow-empty",
         "--html",
+        "--format",
         "--json",
         "--sarif",
       ]),
@@ -323,5 +326,150 @@ describe("kanon cli", () => {
     const report = CheckReportSchema.parse(JSON.parse(logs.join("\n")));
     expect(report.summary.errors).toBe(0);
     expect(process.exitCode).toBeUndefined();
+  });
+
+  it("enforces exit code 2 and structured ErrorReport JSON envelope on invalid usage, config, or empty directories", async () => {
+    const logs: string[] = [];
+    const errs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      logs.push(String(msg ?? ""));
+    });
+    vi.spyOn(console, "error").mockImplementation((msg?: unknown) => {
+      errs.push(String(msg ?? ""));
+    });
+
+    // 1. Nonexistent --cwd with --json -> exit 2 + KANON_INVALID_CWD
+    const missingDir = path.join(os.tmpdir(), `kanon-does-not-exist-${Date.now()}`);
+    await runCli(["node", "kanon", "check", "--cwd", missingDir, "--json"]);
+    expect(process.exitCode).toBe(2);
+    const missingErr = ErrorReportSchema.parse(JSON.parse(logs.join("\n")));
+    expect(missingErr.error.code).toBe("KANON_INVALID_CWD");
+
+    // 2. Conflicting --json and --sarif -> exit 2 + KANON_CONFLICTING_FLAGS
+    process.exitCode = undefined;
+    logs.length = 0;
+    const emptyRepo = createFixtureRepo({});
+    await runCli(["node", "kanon", "check", "--cwd", emptyRepo, "--json", "--sarif"]);
+    expect(process.exitCode).toBe(2);
+    const flagErr = ErrorReportSchema.parse(JSON.parse(logs.join("\n")));
+    expect(flagErr.error.code).toBe("KANON_CONFLICTING_FLAGS");
+
+    // 3. Unknown CLI option -> exit 2 + KANON_CONFLICTING_FLAGS
+    process.exitCode = undefined;
+    logs.length = 0;
+    await runCli(["node", "kanon", "check", "--cwd", emptyRepo, "--json", "--bogus-flag"]);
+    expect(process.exitCode).toBe(2);
+    const optErr = ErrorReportSchema.parse(JSON.parse(logs.join("\n")));
+    expect(optErr.error.code).toBe("KANON_CONFLICTING_FLAGS");
+
+    // 4. Empty directory without --allow-empty -> exit 2 + KANON_NO_SURFACE
+    process.exitCode = undefined;
+    logs.length = 0;
+    await runCli(["node", "kanon", "check", "--cwd", emptyRepo, "--json"]);
+    expect(process.exitCode).toBe(2);
+    const emptyErr = ErrorReportSchema.parse(JSON.parse(logs.join("\n")));
+    expect(emptyErr.error.code).toBe("KANON_NO_SURFACE");
+
+    // 5. Empty directory WITH --allow-empty -> exit 0
+    process.exitCode = undefined;
+    logs.length = 0;
+    await runCli(["node", "kanon", "check", "--cwd", emptyRepo, "--allow-empty", "--format=json"]);
+    expect(process.exitCode).toBeUndefined();
+    const allowedReport = CheckReportSchema.parse(JSON.parse(logs.join("\n")));
+    expect(allowedReport.summary.files).toBe(0);
+
+    // 6. Invalid .kanon/config.json in text mode -> exit 2 + stderr diagnostic
+    process.exitCode = undefined;
+    errs.length = 0;
+    const badCfgRepo = createFixtureRepo({
+      ".kanon/config.json": "{ not-json",
+    });
+    await runCli(["node", "kanon", "check", "--cwd", badCfgRepo]);
+    expect(process.exitCode).toBe(2);
+    expect(errs.join("\n")).toContain("[KANON_INVALID_CONFIG]");
+
+    // 7. Unknown git ref -> exit 2 + KANON_GIT_BAD_REF
+    process.exitCode = undefined;
+    logs.length = 0;
+    const gitRepo = createFixtureRepo({
+      "src/styles/global.css": ":root { --primary: #ff5500; }\n",
+      "src/App.tsx": "export const App = () => <main className='bg-(--primary)' />;\n",
+    });
+    execFileSync("git", ["init"], { cwd: gitRepo, stdio: "ignore" });
+    await runCli(["node", "kanon", "check", "--cwd", gitRepo, "--changed", "nosuchref", "--json"]);
+    expect(process.exitCode).toBe(2);
+    const gitErr = ErrorReportSchema.parse(JSON.parse(logs.join("\n")));
+    expect(gitErr.error.code).toBe("KANON_GIT_BAD_REF");
+
+    // 8. --format sarif produces valid SARIF 2.1.0
+    process.exitCode = undefined;
+    logs.length = 0;
+    await runCli(["node", "kanon", "check", "--cwd", gitRepo, "--format", "sarif"]);
+    expect(process.exitCode).toBeUndefined();
+    const sarif = JSON.parse(logs.join("\n")) as { version?: string };
+    expect(sarif.version).toBe("2.1.0");
+  });
+
+  it("exits with code 1 on warn-tier baseline regressions when --fail-on-regression is set", async () => {
+    const repo = createFixtureRepo({
+      "src/styles/global.css": ":root { --primary: #ff5500; }\n",
+      "src/App.tsx": [
+        "export function App() {",
+        "  return (",
+        "    <div>",
+        '      <span className="text-[11px]">1</span>',
+        '      <span className="text-[11px]">2</span>',
+        '      <span className="text-[11px]">3</span>',
+        '      <span className="text-[11px]">4</span>',
+        '      <span className="text-[11px]">5</span>',
+        "    </div>",
+        "  );",
+        "}",
+      ].join("\n"),
+    });
+
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      logs.push(String(msg ?? ""));
+    });
+
+    await runCli(["node", "kanon", "check", "--cwd", repo, "--update-baseline"]);
+    expect(process.exitCode).toBeUndefined();
+
+    // Add a 6th occurrence of the baselined warn-tier arbitrary value
+    writeFileSync(
+      path.join(repo, "src/App.tsx"),
+      [
+        "export function App() {",
+        "  return (",
+        "    <div>",
+        '      <span className="text-[11px]">1</span>',
+        '      <span className="text-[11px]">2</span>',
+        '      <span className="text-[11px]">3</span>',
+        '      <span className="text-[11px]">4</span>',
+        '      <span className="text-[11px]">5</span>',
+        '      <span className="text-[11px]">6</span>',
+        "    </div>",
+        "  );",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    // Without --fail-on-regression, warn-tier regression still exits 0
+    logs.length = 0;
+    await runCli(["node", "kanon", "check", "--cwd", repo, "--json"]);
+    expect(process.exitCode).toBeUndefined();
+    const warnReport = CheckReportSchema.parse(JSON.parse(logs.join("\n")));
+    expect(warnReport.summary.regressions).toBe(1);
+    expect(warnReport.diagnostics[0]?.newLocations).toHaveLength(1);
+
+    // With --fail-on-regression, warn-tier regression exits 1
+    logs.length = 0;
+    process.exitCode = undefined;
+    await runCli(["node", "kanon", "check", "--cwd", repo, "--fail-on-regression", "--json"]);
+    expect(process.exitCode).toBe(1);
+    const strictReport = CheckReportSchema.parse(JSON.parse(logs.join("\n")));
+    expect(strictReport.summary.regressions).toBe(1);
   });
 });

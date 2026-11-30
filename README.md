@@ -65,6 +65,8 @@ npx kanon-ui scan --cwd apps/web --write
 
 Once installed as a devDependency (`pnpm add -D kanon-ui`), both `kanon` and `kanon-ui` binaries are available locally (e.g. `pnpm kanon check`).
 
+See [docs/exit-codes.md](docs/exit-codes.md) for the 3-way CLI exit-code contract (`0` / `1` / `2`), `--fail-on-regression`, and the JSON Schema at [docs/report-schema.json](docs/report-schema.json).
+
 ### Inline Suppressions (Reason Required)
 
 When an exception is intentional, suppress a single site with a mandatory `-- <reason>`:
