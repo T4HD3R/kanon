@@ -243,7 +243,7 @@ describe("kanon cli", () => {
     git(["config", "user.email", "test@kanon.dev"]);
     git(["config", "user.name", "Kanon Test"]);
     git(["add", "."]);
-    git(["commit", "-m", "init"]);
+    git(["commit", "--no-gpg-sign", "--no-verify", "-m", "init"]);
 
     // Modify only Clean.tsx cleanly: Legacy.tsx error should not block --changed
     writeFileSync(

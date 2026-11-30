@@ -151,7 +151,7 @@ try {
   run("git", ["config", "user.email", "smoke@kanon.dev"], fixtureDir);
   run("git", ["config", "user.name", "Kanon Smoke"], fixtureDir);
   run("git", ["add", "."], fixtureDir);
-  run("git", ["commit", "-m", "init"], fixtureDir);
+  run("git", ["commit", "--no-gpg-sign", "--no-verify", "-m", "init"], fixtureDir);
 
   const initStart = performance.now();
   const initOut = run(
