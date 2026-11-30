@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Kanon symbol (black)</title>
+  <g id="symbol" fill="#18181B">
+    <path d="M28 96 H85 L133 48 H228 V88 H151 L103 136 H28 Z"/>
+    <path d="M228 160 H171 L123 208 H28 V168 H105 L153 120 H228 Z"/>
+  </g>
+</svg>

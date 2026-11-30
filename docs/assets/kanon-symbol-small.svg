@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="title">
+  <title id="title">Kanon symbol (small-size optical cut)</title>
+  <g id="symbol">
+    <path fill="#D9381E" d="M16 92 H80 L132 40 H240 V84 H148 L96 136 H16 Z"/>
+    <path fill="#18181B" d="M240 164 H176 L124 216 H16 V172 H108 L160 120 H240 Z"/>
+  </g>
+</svg>

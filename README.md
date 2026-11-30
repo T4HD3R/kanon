@@ -1,4 +1,10 @@
-# Kanon
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/kanon-logo-horizontal-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/kanon-logo-horizontal-color.svg" />
+    <img alt="Kanon" src="docs/assets/kanon-logo-horizontal-color.svg" height="44" />
+  </picture>
+</p>
 
 > Keep AI coding agents faithful to your existing design system.
 
