@@ -21,16 +21,16 @@ Most AI UI skills only help you generate a one-off landing page. The moment an A
 
 Kanon complements—rather than duplicates—single-file Tailwind linters such as `oxlint` + `@shadcn/lint`:
 
-- **`@shadcn/lint` + `oxlint`**: Single-file class rules (`no-arbitrary-values`, `no-restyle`).
-- **Kanon**: Repository-wide component inventory, multi-file CSS token source-of-truth & undefined-token checks, shadow-UI detection, watermark baseline freezing, `DESIGN.md` sync, and derived agent context.
+- **`@shadcn/lint` + `oxlint`**: Single-file class rules (`no-arbitrary-values`, `no-restyle`, one-off hardcoded colors like `bg-[#3b82f6]` or `text-white`).
+- **Kanon**: Repository-wide component inventory, multi-file CSS token source-of-truth & undefined-token/utility checks (e.g. `text-caption`, `bg-chart-6`, `bg-(--missing)`), shadow-UI detection, watermark baseline freezing, `DESIGN.md` sync, and derived agent context.
 
 ## Severity Philosophy (Provable Errors Only)
 
-| Tier           | Fails CI? | Default Rules                                                                 | Rationale                                                                                  |
-| :------------- | :-------: | :---------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------- |
-| **`error`**    |    Yes    | `kanon/token-drift`, `kanon/undefined-token`                                  | 100% objective, provable mismatches                                                        |
-| **`warn`**     |    No     | `kanon/shadow-ui`, `kanon/unused-primitive`, `kanon/repeated-arbitrary-value` | High-signal governance smells that may have intentional exceptions                         |
-| **`advisory`** |    No     | `kanon/god-view`, `kanon/state-soup`                                          | Heuristic guidance for AI agents (`.kanon/.cache/context.md`) and reports; never blocks CI |
+| Tier           | Fails CI? | Default Rules                                                                                                            | Rationale                                                                                  |
+| :------------- | :-------: | :----------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------- |
+| **`error`**    |    Yes    | `kanon/token-drift`, `kanon/undefined-token`, `kanon/undefined-utility`, `kanon/missing-css-entry`, `kanon/broken-asset` | 100% objective, provable mismatches                                                        |
+| **`warn`**     |    No     | `kanon/shadow-ui`, `kanon/unused-primitive`, `kanon/repeated-arbitrary-value`, `kanon/invalid-ignore`                    | High-signal governance smells that may have intentional exceptions                         |
+| **`advisory`** |    No     | `kanon/god-view`, `kanon/state-soup`                                                                                     | Heuristic guidance for AI agents (`.kanon/.cache/context.md`) and reports; never blocks CI |
 
 ## CLI Usage (`npx kanon-ui`)
 
