@@ -4,7 +4,7 @@ Thank you for your interest in contributing to Kanon.
 
 ## Prerequisites
 
-- Node.js `>= 22` (see `.nvmrc`)
+- Node.js `>= 22.18` (see `.nvmrc`) for monorepo build tooling (`tsdown`); the published `kanon-ui` CLI supports Node `^20.19.0 || >= 22.12.0`
 - `pnpm` `12.x` (`corepack enable`)
 
 ## Setup

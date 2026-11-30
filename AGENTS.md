@@ -7,7 +7,7 @@ Engineering contract for AI coding agents and human contributors working on **Ka
 **Kanon** keeps AI coding agents faithful to your existing design system, anchored first on `React + TypeScript + Tailwind CSS v4 + shadcn/ui` (Radix UI, Base UI, and third-party shadcn registries such as `@coss`).
 
 - **Complement, do not duplicate `@shadcn/lint`**: Leave single-file Tailwind class linting (`no-arbitrary-values`, `no-restyle`) to `oxlint` + `@shadcn/lint`. Kanon owns repository-level guarantees: component inventory, token source-of-truth drift, undefined-token detection, shadow-UI detection, baseline debt freezing, and (in v0.2) state-matrix specs + multi-state visual verification.
-- **Keep core light; asset generation stays a separate plugin**: Core Kanon must stay zero-GPU and runnable via `npx` in milliseconds. Core only maintains the `.kanon/assets.json` manifest contract; image/video generation pipelines belong in a separate `@kanon/asset` plugin.
+- **Keep core light; asset generation stays a separate plugin**: Core Kanon (`kanon-ui` CLI, exposing `kanon` and `kanon-ui` binaries) must stay zero-GPU and runnable via `npx kanon-ui` in milliseconds. Core only maintains the `.kanon/assets.json` manifest contract; image/video generation pipelines belong in a separate `@kanon-ui/asset` plugin.
 - **Provable-only CI errors**: Default `error` rules must be objectively provable (`kanon/token-drift`, `kanon/undefined-token`). Subjective/contextual smells default to `warn`, and heuristic complexity rules (`kanon/god-view`, `kanon/state-soup`) default to `advisory` (never blocking CI).
 - **Zero-pollution target footprint**: All target-repo artifacts live under `.kanon/`. Committed contracts (`config.json`, `baseline.json`, `specs/*.json`, `assets.json`) are strictly separated from gitignored derived artifacts (`.kanon/.cache/*`). Derived docs (`.kanon/.cache/context.md`) are always generated from code and tokens—never hand-maintained.
 
@@ -16,10 +16,10 @@ Engineering contract for AI coding agents and human contributors working on **Ka
 Do not introduce redundant libraries outside this stack without explicit approval:
 
 - **Monorepo & quality**: `pnpm` (v12+), `turbo`, `typescript` (strict, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`), `oxlint`, `oxfmt`, `vitest`, `knip`, `lefthook`, `tsdown`, `@changesets/cli`
-- **High-performance scanning core** (`packages/scanner`): `tinyglobby` (`fdir`), `oxc-parser` (Rust NAPI), `lightningcss` (Rust NAPI)
-- **Schemas & contracts** (`packages/core`): `zod` v4
-- **CLI** (`packages/cli`): `commander`, `picocolors`
-- **Future v0.2 verifier** (`packages/verifier`, planned): `sharp`, `playwright-core` (optional peer)
+- **High-performance scanning core** (`packages/scanner`, `@kanon-ui/scanner`): `tinyglobby` (`fdir`), `oxc-parser` (Rust NAPI), `lightningcss` (Rust NAPI)
+- **Schemas & contracts** (`packages/core`, `@kanon-ui/core`): `zod` v4
+- **CLI** (`packages/cli`, `kanon-ui`): `commander`, `picocolors`
+- **Future verifier** (`packages/verifier`, `@kanon-ui/verifier`, planned): `sharp`, `playwright-core` (optional peer)
 
 ## 3. Scope, Simplicity & Code Quality
 

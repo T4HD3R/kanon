@@ -1,4 +1,4 @@
-# kanon
+# kanon-ui
 
 > Keep AI coding agents faithful to your existing design system.
 
@@ -8,20 +8,22 @@ Repo-aware design-system guardrails for `React + TypeScript + Tailwind CSS v4 + 
 
 ```bash
 # Detect components.json / tsconfig paths, run initial health check, and scaffold .kanon/
-npx kanon init --yes
+npx kanon-ui init --yes
 
 # Inspect a single UI primitive or CSS token on demand
-npx kanon inspect button
-npx kanon inspect --primary
+npx kanon-ui inspect button
+npx kanon-ui inspect --primary
 
 # Incremental check on Git-changed files (ideal for pre-commit and PRs)
-npx kanon check --changed
+npx kanon-ui check --changed
 
 # Sync DESIGN.md token tables from your CSS source of truth
-npx kanon sync
+npx kanon-ui sync
 
 # Emit SARIF 2.1.0 for GitHub Code Scanning
-npx kanon check --sarif > kanon.sarif
+npx kanon-ui check --sarif > kanon.sarif
 ```
+
+Installing `kanon-ui` locally exposes both `kanon` and `kanon-ui` binaries (e.g. `pnpm kanon check`).
 
 See the full repository documentation at [github.com/T4HD3R/kanon](https://github.com/T4HD3R/kanon).

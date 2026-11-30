@@ -11,15 +11,15 @@ Use this skill whenever creating or modifying production UI in a repository mana
 
 ### 1. Sync & Read Design Context First
 
-- Run `npx kanon scan --write` and read `.kanon/.cache/context.md` before designing or editing UI code.
+- Run `npx kanon-ui scan --write` and read `.kanon/.cache/context.md` before designing or editing UI code.
 - `context.md` lists every installed primitive with its exact import path, exports, and variants, plus every CSS token grouped semantically (`Surface`, `Color`, `Typography`, `Radius & Spacing`, `Other`).
 - Never guess installed component names, variant props, or `--token` names from memory.
 
 ### 2. Inspect Primitives & Tokens on Demand
 
-- Before wiring a specific component or custom property, run `npx kanon inspect <target>` instead of loading full JSON inventories:
-  - Primitive by name or exported symbol: `npx kanon inspect button` or `npx kanon inspect CardHeader`
-  - CSS token: `npx kanon inspect --primary`
+- Before wiring a specific component or custom property, run `npx kanon-ui inspect <target>` instead of loading full JSON inventories:
+  - Primitive by name or exported symbol: `npx kanon-ui inspect button` or `npx kanon-ui inspect CardHeader`
+  - CSS token: `npx kanon-ui inspect --primary`
   - Machine-readable output: append `--json`
 
 ### 3. Implement Faithfully to Repository Source of Truth
@@ -35,18 +35,18 @@ Use this skill whenever creating or modifying production UI in a repository mana
 
 - During iteration, run the fast Git-incremental gate:
   ```bash
-  npx kanon check --changed --json
+  npx kanon-ui check --changed --json
   ```
 - Inspect every returned diagnostic and apply its structured `fix`:
-  - **`kanon/token-drift`**: Run `npx kanon sync` (updates managed `<!-- kanon:tokens:start/end -->` blocks or drifted inline rows in `DESIGN.md` and refreshes `.kanon/.cache/`).
-  - **`kanon/undefined-token`**: Replace with a valid semantic token found via `context.md` / `npx kanon inspect`, or define it in the CSS source of truth.
+  - **`kanon/token-drift`**: Run `npx kanon-ui sync` (updates managed `<!-- kanon:tokens:start/end -->` blocks or drifted inline rows in `DESIGN.md` and refreshes `.kanon/.cache/`).
+  - **`kanon/undefined-token`**: Replace with a valid semantic token found via `context.md` / `npx kanon-ui inspect`, or define it in the CSS source of truth.
   - **`kanon/shadow-ui` / `kanon/repeated-arbitrary-value`**: Replace with the suggested installed primitive or `@theme` token across all listed `locations`.
 - Before finishing or opening a PR, run the full check alongside single-file linting and typechecking:
   ```bash
-  npx kanon check
+  npx kanon-ui check
   ```
 
 ### 5. Never Hand-Edit Derived Caches
 
 - `.kanon/.cache/*` (`inventory.json`, `context.md`, HTML reports) is strictly derived and gitignored.
-- Always edit source CSS/components/docs and regenerate with `npx kanon scan --write` or `npx kanon sync`.
+- Always edit source CSS/components/docs and regenerate with `npx kanon-ui scan --write` or `npx kanon-ui sync`.

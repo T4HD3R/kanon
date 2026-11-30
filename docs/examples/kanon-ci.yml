@@ -42,7 +42,7 @@ jobs:
           # fi
 
           set +e
-          npx --yes kanon@latest "${args[@]}" > kanon.sarif
+          npx --yes kanon-ui@latest "${args[@]}" > kanon.sarif
           status=$?
           set -e
 
@@ -59,11 +59,11 @@ jobs:
         with:
           sarif_file: kanon.sarif
           category: kanon
-          # In monorepos where KANON_CWD is e.g. "apps/web", set:
-          # checkout_path: apps/web
+          # In monorepos where KANON_CWD is e.g. "apps/web", SARIF URIs are normalized
+          # relative to the Git root automatically, so no checkout_path override is needed.
 
       - name: Fail job on provable Kanon errors
         if: steps.kanon.outcome == 'failure'
         run: |
-          echo "Kanon reported one or more provable errors. See SARIF annotations or run 'npx kanon check'."
+          echo "Kanon reported one or more provable errors. See SARIF annotations or run 'npx kanon-ui check'."
           exit 1
