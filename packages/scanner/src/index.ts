@@ -1,27 +1,36 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import type {
-  ArbitraryValueRecord,
-  CustomCssClassRecord,
-  Diagnostic,
-  Inventory,
-  KanonConfig,
-  SourceLocation,
-  TokenReferenceRecord,
-} from "@kanon/core";
+import process from "node:process";
+import {
+  type ArbitraryValueRecord,
+  AssetManifestSchema,
+  ComponentsJsonSchema,
+  type CustomCssClassRecord,
+  type Diagnostic,
+  type Inventory,
+  KANON_PATHS,
+  type KanonConfig,
+  type SourceLocation,
+  type TokenReferenceRecord,
+} from "@kanon-ui/core";
 import { glob } from "tinyglobby";
-import { evaluateRules, matchShadowPrimitive } from "./check.js";
+import { type BrokenAssetFinding, evaluateRules, matchShadowPrimitive } from "./check.js";
 import { scanPrimitiveFile, scanSourceFile, type UiImportContext } from "./code-scanner.js";
-import { loadPathAliases } from "./config-discovery.js";
+import { findWorkspaceRoot, loadPathAliases, resolveRealPath } from "./config-discovery.js";
 import { renderContextMarkdown } from "./context-renderer.js";
 import { scanCssGraph } from "./css-scanner.js";
 import { scanDesignDoc } from "./doc-scanner.js";
 import { getManagedTokenBlockLineRange } from "./doc-sync.js";
 
 export { applyBaseline, type BaselineDiff, createBaseline } from "./baseline.js";
-export { evaluateRules } from "./check.js";
-export { type DiscoveredProjectConfig, discoverProjectConfig } from "./config-discovery.js";
+export { type BrokenAssetFinding, evaluateRules } from "./check.js";
+export {
+  assertWithinBoundary,
+  type DiscoveredProjectConfig,
+  discoverProjectConfig,
+  findWorkspaceRoot,
+} from "./config-discovery.js";
 export {
   classifyTokenGroup,
   renderContextMarkdown,
@@ -57,7 +66,7 @@ export {
   type InspectTokenResult,
   inspectTarget,
 } from "./inspect.js";
-export { renderSarifReport, type SarifLog } from "./sarif-reporter.js";
+export { renderSarifReport, type SarifLog, type SarifRenderOptions } from "./sarif-reporter.js";
 
 export interface ScanResult {
   inventory: Inventory;
@@ -65,17 +74,115 @@ export interface ScanResult {
   contextMarkdown: string;
 }
 
+export interface ScanRepositoryOptions {
+  /** Override whether a missing `config.cssEntry` should emit `kanon/missing-css-entry`. */
+  expectCssEntry?: boolean;
+}
+
+function hasDeclaredComponentsCss(rootDir: string): boolean {
+  const componentsJsonPath = path.resolve(rootDir, "components.json");
+  if (!existsSync(componentsJsonPath)) {
+    return false;
+  }
+  try {
+    const parsed = ComponentsJsonSchema.parse(JSON.parse(readFileSync(componentsJsonPath, "utf8")));
+    return Boolean(parsed.tailwind?.css?.trim());
+  } catch {
+    return false;
+  }
+}
+
+function isExistingFile(absPath: string): boolean {
+  try {
+    return statSync(absPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function normalizeFsPath(p: string): string {
+  const resolved = resolveRealPath(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function validateAssetManifest(
+  cwd: string,
+  rootDir: string,
+  workspaceRoot: string,
+): BrokenAssetFinding[] {
+  const cwdManifestPath = path.resolve(cwd, KANON_PATHS.assets);
+  const rootManifestPath = path.resolve(rootDir, KANON_PATHS.assets);
+  const manifestPath = isExistingFile(cwdManifestPath)
+    ? cwdManifestPath
+    : isExistingFile(rootManifestPath)
+      ? rootManifestPath
+      : undefined;
+  if (!manifestPath) {
+    return [];
+  }
+
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(readFileSync(manifestPath, "utf8"));
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to parse ${KANON_PATHS.assets} at ${manifestPath}: ${msg}`, {
+      cause: err,
+    });
+  }
+
+  const manifest = AssetManifestSchema.parse(parsedRaw);
+  const broken: BrokenAssetFinding[] = [];
+  const realWorkspace = resolveRealPath(workspaceRoot);
+
+  for (const asset of manifest.assets) {
+    if (path.isAbsolute(asset.path)) {
+      broken.push({
+        id: asset.id,
+        path: asset.path,
+        reason: "asset path must be relative to the repository",
+      });
+      continue;
+    }
+    const candidateAbs = path.resolve(rootDir, asset.path);
+    const realCandidate = resolveRealPath(candidateAbs);
+    const rel = path.relative(realWorkspace, realCandidate);
+    if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      broken.push({
+        id: asset.id,
+        path: asset.path,
+        reason: "asset path escapes repository boundary",
+      });
+      continue;
+    }
+    if (!isExistingFile(candidateAbs)) {
+      broken.push({
+        id: asset.id,
+        path: asset.path,
+        reason: "file does not exist on disk",
+      });
+    }
+  }
+
+  return broken;
+}
+
 /**
  * Scans a frontend repository using tinyglobby + oxc-parser + lightningcss
  * and evaluates deterministic Kanon rules. Fully read-only.
  */
-export async function scanRepository(cwd: string, config: KanonConfig): Promise<ScanResult> {
+export async function scanRepository(
+  cwd: string,
+  config: KanonConfig,
+  options?: ScanRepositoryOptions,
+): Promise<ScanResult> {
   const start = performance.now();
   const rootDir = path.resolve(cwd, config.root);
+  const workspaceRoot = findWorkspaceRoot(rootDir);
   const uiDirAbs = path.resolve(rootDir, config.uiDir);
   const uiDirNorm = config.uiDir.replace(/\\/g, "/").replace(/\/+$/, "");
 
-  // 1. Scan CSS entry graph (entry + extra entries + recursive local @imports) via LightningCSS
+  // 1. Scan CSS entry graph (entry + extra entries + recursive local/package @imports) via LightningCSS
   const cssResult = scanCssGraph(rootDir, [config.cssEntry, ...config.cssEntries]);
   const hasCss = cssResult.cssFiles.length > 0;
   const definedTokens = new Set<string>(cssResult.definedTokens);
@@ -115,6 +222,7 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
     for (const tok of r.definedInlineTokens) {
       definedTokens.add(tok);
     }
+    tokenReferences.push(...r.tokenReferences);
     for (const expName of r.record.exports) {
       if (!exportToPrimitive.has(expName)) {
         exportToPrimitive.set(expName, r.record.name);
@@ -147,10 +255,11 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
     ignore: ignorePatterns,
   });
 
-  const uiDirPrefix = `${uiDirAbs}${path.sep}`;
+  const uiDirKey = normalizeFsPath(uiDirAbs);
+  const uiDirPrefix = `${uiDirKey}${path.sep}`;
   const sourcePaths = rawSourcePaths.filter((absPath) => {
-    const resolved = path.resolve(absPath);
-    return resolved !== uiDirAbs && !resolved.startsWith(uiDirPrefix);
+    const resolved = normalizeFsPath(absPath);
+    return resolved !== uiDirKey && !resolved.startsWith(uiDirPrefix);
   });
 
   const files = [];
@@ -233,11 +342,23 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
     }))
     .toSorted((a, b) => b.count - a.count || a.value.localeCompare(b.value));
 
+  const brokenAssets = validateAssetManifest(cwd, rootDir, workspaceRoot);
+
+  const expectCssEntry =
+    options?.expectCssEntry ??
+    (existsSync(path.resolve(cwd, KANON_PATHS.config)) ||
+      config.cssEntries.length > 0 ||
+      config.cssEntry !== "src/styles/global.css" ||
+      hasDeclaredComponentsCss(rootDir));
+
   const durationMs = Math.round((performance.now() - start) * 10) / 10;
 
-  const effectiveCssEntry = cssResult.cssFiles.includes(config.cssEntry)
-    ? config.cssEntry
-    : (cssResult.cssFiles[0] ?? config.cssEntry);
+  const normalizedCssEntry = path
+    .relative(rootDir, path.resolve(rootDir, config.cssEntry))
+    .replace(/\\/g, "/");
+  const effectiveCssEntry = cssResult.cssFiles.includes(normalizedCssEntry)
+    ? normalizedCssEntry
+    : (cssResult.cssFiles[0] ?? normalizedCssEntry);
 
   const inventory: Inventory = {
     version: 1,
@@ -261,6 +382,8 @@ export async function scanRepository(cwd: string, config: KanonConfig): Promise<
     ignoredShadowClasses,
     ignoredGodViewFiles,
     ignoredStateSoupFiles,
+    expectCssEntry,
+    brokenAssets,
   });
   const contextMarkdown = renderContextMarkdown(inventory, diagnostics, config);
 

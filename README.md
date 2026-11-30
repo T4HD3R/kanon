@@ -26,36 +26,38 @@ Kanon complements—rather than duplicates—single-file Tailwind linters such a
 | **`warn`**     |    No     | `kanon/shadow-ui`, `kanon/unused-primitive`, `kanon/repeated-arbitrary-value` | High-signal governance smells that may have intentional exceptions                         |
 | **`advisory`** |    No     | `kanon/god-view`, `kanon/state-soup`                                          | Heuristic guidance for AI agents (`.kanon/.cache/context.md`) and reports; never blocks CI |
 
-## CLI Usage (`npx kanon`)
+## CLI Usage (`npx kanon-ui`)
 
 ```bash
 # Detect components.json / tsconfig paths, run initial health check, and scaffold .kanon/
 # Add --agents to inject Kanon's 6-line guardrail block into AGENTS.md
-npx kanon init --yes --agents
+npx kanon-ui init --yes --agents
 
 # Fast Git-incremental check (staged, unstaged, untracked, or against a base ref)
-npx kanon check --changed
-npx kanon check --changed origin/main
+npx kanon-ui check --changed
+npx kanon-ui check --changed origin/main
 
 # Inspect a single UI primitive (by name or export) or CSS token on demand
-npx kanon inspect button
-npx kanon inspect CardHeader
-npx kanon inspect --primary
+npx kanon-ui inspect button
+npx kanon-ui inspect CardHeader
+npx kanon-ui inspect --primary
 
 # Sync DESIGN.md token tables from CSS source of truth and refresh .kanon/.cache/
-npx kanon sync
-npx kanon sync --init-block
+npx kanon-ui sync
+npx kanon-ui sync --init-block
 
 # Full repository health check (supports --json, --sarif, --html, --update-baseline)
-npx kanon check --cwd apps/web
-npx kanon check --cwd apps/web --update-baseline
-npx kanon check --cwd apps/web --json
-npx kanon check --cwd apps/web --sarif
-npx kanon check --cwd apps/web --html .kanon/.cache/report.html
+npx kanon-ui check --cwd apps/web
+npx kanon-ui check --cwd apps/web --update-baseline
+npx kanon-ui check --cwd apps/web --json
+npx kanon-ui check --cwd apps/web --sarif
+npx kanon-ui check --cwd apps/web --html
 
 # Emit derived inventory.json and semantic-grouped agent context (.kanon/.cache/context.md)
-npx kanon scan --cwd apps/web --write
+npx kanon-ui scan --cwd apps/web --write
 ```
+
+Once installed as a devDependency (`pnpm add -D kanon-ui`), both `kanon` and `kanon-ui` binaries are available locally (e.g. `pnpm kanon check`).
 
 ### Inline Suppressions (Reason Required)
 
@@ -73,11 +75,11 @@ When an exception is intentional, suppress a single site with a mandatory `-- <r
 
 ## GitHub Actions (SARIF Inline PR Annotations)
 
-Copy [docs/examples/kanon-ci.yml](docs/examples/kanon-ci.yml) into `.github/workflows/kanon.yml` to run `npx kanon check --sarif` and upload inline findings to GitHub Code Scanning.
+Copy [docs/examples/kanon-ci.yml](docs/examples/kanon-ci.yml) into `.github/workflows/kanon.yml` to run `npx kanon-ui check --sarif` and upload inline findings to GitHub Code Scanning.
 
 ## Agent Skill
 
-Point your coding agent to [skills/kanon/SKILL.md](skills/kanon/SKILL.md) (also bundled inside the `kanon` npm package at `dist/skills/kanon/SKILL.md`) for the full closed-loop workflow (`scan --write` → `inspect` → `check --changed --json` → `sync`).
+Point your coding agent to [skills/kanon/SKILL.md](skills/kanon/SKILL.md) (also bundled inside the `kanon-ui` npm package at `dist/skills/kanon/SKILL.md`) for the full closed-loop workflow (`scan --write` → `inspect` → `check --changed --json` → `sync`).
 
 ## Target Repository Footprint (`.kanon/`)
 
@@ -88,16 +90,20 @@ Kanon keeps the repository root clean with a single directory separating committ
 └── .kanon/
     ├── config.json          # [committed] scan paths, rule severities, external token allowlist
     ├── baseline.json        # [committed] watermarked frozen legacy findings (optional)
-    ├── specs/               # [committed, v0.2] per-view state & component specs
-    ├── assets.json          # [committed, optional] asset manifest contract for @kanon/asset plugin
+    ├── specs/               # [committed, v0.4] per-view state & component specs
+    ├── assets.json          # [committed, optional] asset manifest contract for @kanon-ui/asset plugin
     └── .cache/              # [gitignored] derived inventory.json, context.md, HTML reports
 ```
 
 ## Roadmap
 
-- **v0.1 (Current)**: Zero-config `components.json` & `tsconfig` discovery, recursive CSS `@import` graph, AST class/variant analysis (`cva`/`tv`/`cn`/`clsx`), watermark baselines, reasoned inline ignores, `init`, `scan`, `inspect`, `sync`, `check --changed`, SARIF 2.1.0, HTML reports, single-package `kanon` CLI.
-- **v0.2 (Next)**: Data-driven view `spec` + multi-state Playwright Contact Sheet `verify` loop (agent drafts `reuseMap` + `stateMatrix`, human reviews, `verify` captures every declared state).
-- **Separate plugin (`@kanon/asset`)**: Style-locked local/cloud image & motion asset pipeline (ComfyUI / Cloud adapters) decoupled from core via `.kanon/assets.json`.
+See [ROADMAP.md](ROADMAP.md) for the full milestone plan from `v0.1.1` through `v1.0.0`:
+
+- **M1 (`v0.1.1`)**: `kanon-ui` / `@kanon-ui/*` namespace, Node `^20.19.0 || >=22.12.0` runtime support, Turborepo monorepo discovery & Git-root SARIF, UTF-8 AST offsets, Tailwind v4 `@theme` & dark-scope accuracy.
+- **M2 (`v0.2.0`)**: `kanon/dark-mode-asymmetry`, structural `kanon/shadow-ui` v2 + composite component inventory, `kanon/primitive-api-mismatch`, `kanon/facade-control`.
+- **M3 (`v0.3.0`)**: `<80ms` cached incremental scanner + `kanon hook` / `kanon init --hooks` for Claude Code & Cursor.
+- **M4 (`v0.4.0`)**: `@kanon-ui/verifier` (`playwright-core` + `sharp`) zero-baseline multi-state DOM geometry, WCAG contrast, `ariaSnapshot`, and WebP Contact Sheets.
+- **M5 (`v1.0.0`)**: Public 10+1 OSS Battlefield Corpus (`BENCHMARKS.md`), composite GitHub Action, and `npx skills add` distribution.
 
 ## High-Performance Architecture
 

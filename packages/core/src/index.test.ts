@@ -7,13 +7,15 @@ import {
   UiSpecSchema,
 } from "./index.js";
 
-describe("@kanon/core schemas", () => {
+describe("@kanon-ui/core schemas", () => {
   it("applies provable-only error defaults for minimal kanon config", () => {
     const parsed = KanonConfigSchema.parse({});
     expect(parsed.version).toBe(1);
     expect(parsed.surface).toBe("workspace");
     expect(parsed.rules.tokenDrift).toBe("error");
     expect(parsed.rules.undefinedToken).toBe("error");
+    expect(parsed.rules.missingCssEntry).toBe("error");
+    expect(parsed.rules.brokenAsset).toBe("error");
     expect(parsed.rules.shadowUi).toBe("warn");
     expect(parsed.rules.unusedPrimitives).toBe("warn");
     expect(parsed.rules.repeatedArbitraryValues).toBe("warn");
@@ -21,6 +23,10 @@ describe("@kanon/core schemas", () => {
     expect(parsed.rules.stateSoup).toBe("advisory");
     expect(KANON_PATHS.baseline).toBe(".kanon/baseline.json");
     expect(KANON_PATHS.cacheDir).toBe(".kanon/.cache");
+    expect(KANON_PATHS.reportHtml).toBe(".kanon/.cache/report.html");
+    expect("tokens" in KANON_PATHS).toBe(false);
+    expect("presetsDir" in KANON_PATHS).toBe(false);
+    expect("report" in KANON_PATHS).toBe(false);
   });
 
   it("validates a structured ui spec with component mapping and state matrix", () => {

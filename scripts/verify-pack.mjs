@@ -27,7 +27,7 @@ const tarCmd = process.platform === "win32" ? "tar.exe" : "tar";
 function run(cmd, args, cwd, extraEnv = {}) {
   const isWinShim = process.platform === "win32" && (cmd === "pnpm" || cmd === "npm");
   const execCmd = isWinShim ? (process.env.ComSpec ?? "cmd.exe") : cmd;
-  const execArgs = isWinShim ? ["/d", "/c", `${cmd}.cmd`, ...args] : args;
+  const execArgs = isWinShim ? ["/d", "/c", cmd, ...args] : args;
   return execFileSync(execCmd, execArgs, {
     cwd,
     encoding: "utf8",
@@ -59,8 +59,12 @@ try {
   }
   const deps = packedPkg.dependencies ?? {};
   for (const [depName, depSpec] of Object.entries(deps)) {
-    if (depName.startsWith("@kanon/") || String(depSpec).startsWith("workspace:")) {
-      throw new Error(`Packed kanon dependencies leaked internal dep: ${depName}@${depSpec}`);
+    if (
+      depName.startsWith("@kanon/") ||
+      depName.startsWith("@kanon-ui/") ||
+      String(depSpec).startsWith("workspace:")
+    ) {
+      throw new Error(`Packed kanon-ui dependencies leaked internal dep: ${depName}@${depSpec}`);
     }
   }
 
@@ -84,9 +88,13 @@ try {
     distSource.includes('"@kanon/core"') ||
     distSource.includes("'@kanon/core'") ||
     distSource.includes('"@kanon/scanner"') ||
-    distSource.includes("'@kanon/scanner'")
+    distSource.includes("'@kanon/scanner'") ||
+    distSource.includes('"@kanon-ui/core"') ||
+    distSource.includes("'@kanon-ui/core'") ||
+    distSource.includes('"@kanon-ui/scanner"') ||
+    distSource.includes("'@kanon-ui/scanner'")
   ) {
-    throw new Error("Bundled dist still imports internal @kanon/* workspace packages");
+    throw new Error("Bundled dist still imports internal @kanon-ui/* workspace packages");
   }
 
   // 3. Install packed tarball into an isolated consumer directory (uses npm cache / registry)
@@ -99,9 +107,16 @@ try {
   );
   run("npm", ["install", "--no-audit", "--no-fund", tarballPath], installDir);
 
-  const installedCli = path.join(installDir, "node_modules", "kanon", "dist", "cli.js");
+  const installedCli = path.join(installDir, "node_modules", "kanon-ui", "dist", "cli.js");
   if (!existsSync(installedCli)) {
-    throw new Error(`Installed kanon CLI binary not found at ${installedCli}`);
+    throw new Error(`Installed kanon-ui CLI binary not found at ${installedCli}`);
+  }
+  const binExt = process.platform === "win32" ? ".cmd" : "";
+  for (const binName of ["kanon", "kanon-ui"]) {
+    const binPath = path.join(installDir, "node_modules", ".bin", `${binName}${binExt}`);
+    if (!existsSync(binPath)) {
+      throw new Error(`Expected installed CLI bin shim not found at ${binPath}`);
+    }
   }
 
   // 4. Create a realistic Git fixture repo and exercise the full CLI workflow

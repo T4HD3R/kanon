@@ -8,11 +8,11 @@ export default defineConfig({
   format: ["esm"],
   fixedExtension: false,
   platform: "node",
-  target: "node22",
+  target: "node20",
   dts: true,
   clean: true,
   deps: {
-    alwaysBundle: ["@kanon/core", "@kanon/scanner"],
+    alwaysBundle: ["@kanon-ui/core", "@kanon-ui/scanner"],
     onlyBundle: false,
   },
   copy: [{ from: "../../skills/kanon/SKILL.md", to: "dist/skills/kanon" }],

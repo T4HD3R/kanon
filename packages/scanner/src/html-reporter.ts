@@ -1,4 +1,4 @@
-import type { Diagnostic, Inventory } from "@kanon/core";
+import type { Diagnostic, Inventory } from "@kanon-ui/core";
 import type { BaselineDiff } from "./baseline.js";
 
 function escapeHtml(text: string): string {

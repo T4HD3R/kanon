@@ -7,5 +7,5 @@
   "access": "public",
   "baseBranch": "main",
   "updateInternalDependencies": "patch",
-  "ignore": ["@kanon/core", "@kanon/scanner"]
+  "ignore": ["@kanon-ui/core", "@kanon-ui/scanner"]
 }

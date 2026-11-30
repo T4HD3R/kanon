@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { CssTokenRecord, Diagnostic, Inventory, KanonConfig } from "@kanon/core";
+import type { CssTokenRecord, Diagnostic, Inventory, KanonConfig } from "@kanon-ui/core";
 
 export type TokenSemanticGroup = "Surface" | "Color" | "Typography" | "Radius & Spacing" | "Other";
 

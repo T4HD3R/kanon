@@ -209,8 +209,8 @@ importers:
   packages/cli:
     dependencies:
       commander:
-        specifier: ^15.1.0
-        version: 15.1.0
+        specifier: ^14.0.3
+        version: 14.0.3
       lightningcss:
         specifier: ^1.33.0
         version: 1.33.0
@@ -227,10 +227,10 @@ importers:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
-      '@kanon/core':
+      '@kanon-ui/core':
         specifier: workspace:*
         version: link:../core
-      '@kanon/scanner':
+      '@kanon-ui/scanner':
         specifier: workspace:*
         version: link:../scanner
 
@@ -242,7 +242,7 @@ importers:
 
   packages/scanner:
     dependencies:
-      '@kanon/core':
+      '@kanon-ui/core':
         specifier: workspace:*
         version: link:../core
       lightningcss:
@@ -1281,9 +1281,9 @@ packages:
     resolution: {integrity: sha512-XWAtwJ6OHO+tj0EKCs0Y2UamnyOxseZWltU4x2U2wh8g4AigdjwvtUjvLP2tqkA/avxHEtzxNaqGq/YGNwckKg==}
     engines: {node: '>=18'}
 
-  commander@15.1.0:
-    resolution: {integrity: sha512-cgnQ88TRrWcC7pVq46RzJVRMktu3W2RcbnoidnfBsl1bmDCBwJS/udcIZpKoCrbAYYaCqsz1yZCVIgbIaU3ddQ==}
-    engines: {node: '>=22.12.0'}
+  commander@14.0.3:
+    resolution: {integrity: sha512-H+y0Jo/T1RZ9qPP4Eh1pkcQcLRglraJaSLoyOtHxu6AapkjWVCy2Sit1QQ4x3Dng8qDlSsZEet7g5Pq06MvTgw==}
+    engines: {node: '>=20'}
 
   defu@6.1.7:
     resolution: {integrity: sha512-7z22QmUWiQ/2d0KkdYmANbRUVABpZ9SNYyH5vx6PZ+nE5bcC0l7uFvEfHlyld/HcGBFTL536ClDt3DEcSlEJAQ==}
@@ -2530,7 +2530,7 @@ snapshots:
 
   chai@6.3.0: {}
 
-  commander@15.1.0: {}
+  commander@14.0.3: {}
 
   defu@6.1.7: {}
 

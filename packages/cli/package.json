@@ -1,5 +1,5 @@
 {
-  "name": "kanon",
+  "name": "kanon-ui",
   "version": "0.1.0",
   "description": "Keep AI coding agents faithful to your existing design system.",
   "keywords": [
@@ -23,7 +23,8 @@
     "directory": "packages/cli"
   },
   "bin": {
-    "kanon": "./dist/cli.js"
+    "kanon": "./dist/cli.js",
+    "kanon-ui": "./dist/cli.js"
   },
   "files": [
     "dist",
@@ -45,7 +46,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "commander": "^15.1.0",
+    "commander": "^14.0.3",
     "lightningcss": "^1.33.0",
     "oxc-parser": "^0.160.0",
     "picocolors": "^1.1.1",
@@ -53,10 +54,10 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@kanon/core": "workspace:*",
-    "@kanon/scanner": "workspace:*"
+    "@kanon-ui/core": "workspace:*",
+    "@kanon-ui/scanner": "workspace:*"
   },
   "engines": {
-    "node": ">=22"
+    "node": "^20.19.0 || >=22.12.0"
   }
 }
