@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   AssetManifestSchema,
   BaselineSchema,
+  DiagnosticFixSchema,
   ErrorReportSchema,
   generateReportJsonSchema,
   KANON_PATHS,
@@ -132,5 +133,44 @@ describe("@kanon-ui/core schemas", () => {
     const schema = generateReportJsonSchema();
     expect(schema["$schema"]).toBe("https://json-schema.org/draft/2020-12/schema");
     expect(Array.isArray(schema["anyOf"])).toBe(true);
+  });
+
+  it("enforces discriminated-union DiagnosticFixSchema and default rules", () => {
+    const parsed = KanonConfigSchema.parse({});
+    expect(parsed.rules.undefinedUtility).toBe("error");
+    expect(parsed.rules.invalidIgnore).toBe("warn");
+
+    // Rejects prose with spaces in `replace.replacement`
+    expect(
+      DiagnosticFixSchema.safeParse({
+        kind: "replace",
+        summary: "Bad prose replacement",
+        target: "text-[11px]",
+        replacement: "@theme semantic token",
+      }).success,
+    ).toBe(false);
+
+    // Accepts literal replacement without whitespace
+    expect(
+      DiagnosticFixSchema.safeParse({
+        kind: "add-import-and-replace",
+        summary: "Use Button",
+        target: "<button>",
+        replacement: "<Button>",
+        import: { source: "@/components/ui/button", named: ["Button"] },
+      }).success,
+    ).toBe(true);
+
+    // Accepts define-token with candidates
+    expect(
+      DiagnosticFixSchema.safeParse({
+        kind: "define-token",
+        summary: "Define token",
+        target: "--accent",
+        file: "src/styles/theme.css",
+        block: ":root",
+        candidates: ["--accent-foreground"],
+      }).success,
+    ).toBe(true);
   });
 });

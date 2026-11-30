@@ -126,6 +126,16 @@
                 "exclusiveMinimum": 0,
                 "maximum": 9007199254740991
               },
+              "endLine": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "endColumn": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
               "fingerprint": {
                 "type": "string",
                 "minLength": 1
@@ -231,31 +241,201 @@
                 "additionalProperties": false
               },
               "fix": {
-                "type": "object",
-                "properties": {
-                  "kind": {
-                    "type": "string",
-                    "enum": ["command", "replace", "refactor"]
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "run-command"
+                      },
+                      "summary": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "command": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": ["kind", "summary", "command"],
+                    "additionalProperties": false
                   },
-                  "summary": {
-                    "type": "string",
-                    "minLength": 1
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "define-token"
+                      },
+                      "summary": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "target": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "file": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "block": {
+                        "type": "string",
+                        "enum": [":root", "@theme", "@theme inline"]
+                      },
+                      "candidates": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    },
+                    "required": ["kind", "summary", "target", "candidates"],
+                    "additionalProperties": false
                   },
-                  "command": {
-                    "type": "string",
-                    "minLength": 1
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "replace"
+                      },
+                      "summary": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "target": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "replacement": {
+                        "type": "string",
+                        "pattern": "^\\S+$"
+                      }
+                    },
+                    "required": ["kind", "summary", "target", "replacement"],
+                    "additionalProperties": false
                   },
-                  "target": {
-                    "type": "string",
-                    "minLength": 1
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "add-import-and-replace"
+                      },
+                      "summary": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "target": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "replacement": {
+                        "type": "string",
+                        "pattern": "^\\S+$"
+                      },
+                      "import": {
+                        "type": "object",
+                        "properties": {
+                          "source": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "named": {
+                            "minItems": 1,
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "minLength": 1
+                            }
+                          }
+                        },
+                        "required": ["source", "named"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": ["kind", "summary", "target", "replacement", "import"],
+                    "additionalProperties": false
                   },
-                  "replacement": {
-                    "type": "string",
-                    "minLength": 1
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "review"
+                      },
+                      "summary": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "target": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "importers": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "import": {
+                        "type": "object",
+                        "properties": {
+                          "source": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "named": {
+                            "minItems": 1,
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "minLength": 1
+                            }
+                          }
+                        },
+                        "required": ["source", "named"],
+                        "additionalProperties": false
+                      }
+                    },
+                    "required": ["kind", "summary", "target", "importers"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "refactor"
+                      },
+                      "summary": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "target": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "command": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "file": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "block": {
+                        "type": "string",
+                        "enum": [":root", "@theme", "@theme inline"]
+                      }
+                    },
+                    "required": ["kind", "summary"],
+                    "additionalProperties": false
                   }
-                },
-                "required": ["kind", "summary"],
-                "additionalProperties": false
+                ]
               },
               "suggestion": {
                 "type": "string"
