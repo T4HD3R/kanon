@@ -23,7 +23,12 @@ import { scanCssGraph } from "./css-scanner.js";
 import { scanDesignDoc } from "./doc-scanner.js";
 import { getManagedTokenBlockLineRange } from "./doc-sync.js";
 
-export { applyBaseline, type BaselineDiff, createBaseline } from "./baseline.js";
+export {
+  applyBaseline,
+  type BaselineDiff,
+  type BaselineOptions,
+  createBaseline,
+} from "./baseline.js";
 export { type BrokenAssetFinding, evaluateRules } from "./check.js";
 export {
   assertWithinBoundary,

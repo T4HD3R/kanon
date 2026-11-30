@@ -16,6 +16,56 @@ export const KANON_PATHS = {
   verifyDir: `${KANON_DIR}/.cache/verify`,
 } as const;
 
+export const KanonErrorCodeSchema = z.enum([
+  "KANON_INVALID_CWD",
+  "KANON_NO_SURFACE",
+  "KANON_GIT_NOT_REPO",
+  "KANON_GIT_BAD_REF",
+  "KANON_CONFLICTING_FLAGS",
+  "KANON_INVALID_CONFIG",
+  "KANON_INVALID_BASELINE",
+  "KANON_RUNTIME_ERROR",
+]);
+export type KanonErrorCode = z.infer<typeof KanonErrorCodeSchema>;
+
+export class KanonError extends Error {
+  readonly code: KanonErrorCode;
+  readonly hint?: string;
+
+  constructor(
+    code: KanonErrorCode,
+    message: string,
+    options?: { hint?: string | undefined; cause?: unknown },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = "KanonError";
+    this.code = code;
+    if (options?.hint !== undefined) {
+      this.hint = options.hint;
+    }
+  }
+}
+
+export const ErrorReportSchema = z.object({
+  schemaVersion: z.literal(CHECK_REPORT_SCHEMA_VERSION),
+  error: z.object({
+    code: KanonErrorCodeSchema,
+    message: z.string().min(1),
+    hint: z.string().min(1).optional(),
+  }),
+});
+export type ErrorReport = z.infer<typeof ErrorReportSchema>;
+
+export const FailOnConditionSchema = z.enum(["error", "regression"]);
+export type FailOnCondition = z.infer<typeof FailOnConditionSchema>;
+
+export const RegressionInfoSchema = z.object({
+  baselined: z.number().int().nonnegative(),
+  current: z.number().int().nonnegative(),
+  delta: z.number().int().positive(),
+});
+export type RegressionInfo = z.infer<typeof RegressionInfoSchema>;
+
 export const SurfaceProfileSchema = z.enum(["marketing", "workspace", "admin", "mobile"]);
 export type SurfaceProfile = z.infer<typeof SurfaceProfileSchema>;
 
@@ -39,6 +89,8 @@ export const SourceLocationSchema = z.object({
   file: z.string().min(1),
   line: z.number().int().positive(),
   column: z.number().int().positive().optional(),
+  endLine: z.number().int().positive().optional(),
+  endColumn: z.number().int().positive().optional(),
 });
 export type SourceLocation = z.infer<typeof SourceLocationSchema>;
 
@@ -133,6 +185,8 @@ export const KanonConfigSchema = z.object({
     }),
   /** Additional custom property names/prefixes treated as defined externally (e.g. third-party libs). */
   knownExternalTokens: z.array(z.string()).default([]),
+  /** Conditions that cause `kanon check` to exit with code 1. */
+  failOn: z.array(FailOnConditionSchema).default(["error"]),
 });
 export type KanonConfig = z.infer<typeof KanonConfigSchema>;
 
@@ -275,6 +329,7 @@ export const DiagnosticSchema = z.object({
   severity: DiagnosticSeveritySchema,
   file: z.string().min(1),
   line: z.number().int().positive(),
+  column: z.number().int().positive().optional(),
   /** Stable identifier used for baseline freezing across line-number shifts. */
   fingerprint: z.string().min(1),
   message: z.string().min(1),
@@ -282,6 +337,10 @@ export const DiagnosticSchema = z.object({
   items: z.array(z.string()).optional(),
   /** Full list of affected locations (e.g. all occurrences for repeated arbitrary values or merged drift). */
   locations: z.array(SourceLocationSchema).optional(),
+  /** Subset of `locations` newly introduced beyond the frozen baseline watermark. */
+  newLocations: z.array(SourceLocationSchema).optional(),
+  /** Watermark regression metadata populated when an existing baseline entry regresses. */
+  regression: RegressionInfoSchema.optional(),
   /** Machine-actionable remediation guidance for AI coding agents. */
   fix: DiagnosticFixSchema.optional(),
   suggestion: z.string().optional(),
@@ -295,6 +354,8 @@ export const BaselineEntrySchema = z.object({
   severity: DiagnosticSeveritySchema,
   /** High-water occurrence count for count-based rules; exceeding it flags a new regression. */
   count: z.number().int().positive().optional(),
+  /** Line-insensitive occurrence keys for pinpointing `newLocations` on count regressions. */
+  locationKeys: z.array(z.string()).optional(),
   /** Exact frozen sub-items for merged rules (e.g. token-drift); any unlisted item flags a new regression. */
   items: z.array(z.string()).optional(),
 });
@@ -326,7 +387,29 @@ export const CheckReportSchema = z.object({
     advisories: z.number().int().nonnegative(),
     baselined: z.number().int().nonnegative().optional(),
     resolved: z.number().int().nonnegative().optional(),
+    regressions: z.number().int().nonnegative().optional(),
   }),
   diagnostics: z.array(DiagnosticSchema),
 });
 export type CheckReport = z.infer<typeof CheckReportSchema>;
+
+export const ReportEnvelopeSchema = z.union([CheckReportSchema, ErrorReportSchema]);
+export type ReportEnvelope = z.infer<typeof ReportEnvelopeSchema>;
+
+/**
+ * Generates the Draft 2020-12 JSON Schema for `kanon check --json` outputs
+ * (CheckReport on exit 0/1, ErrorReport on exit 2).
+ */
+export function generateReportJsonSchema(): Record<string, unknown> {
+  const generated = z.toJSONSchema(ReportEnvelopeSchema, {
+    target: "draft-2020-12",
+  }) as Record<string, unknown>;
+  return {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    $id: "https://github.com/T4HD3R/kanon/blob/main/docs/report-schema.json",
+    title: "Kanon Check Report & Error Envelope (schemaVersion 1)",
+    description:
+      "Machine-readable JSON output emitted by `kanon check --json` (CheckReport on exit 0/1, ErrorReport on exit 2).",
+    ...generated,
+  };
+}

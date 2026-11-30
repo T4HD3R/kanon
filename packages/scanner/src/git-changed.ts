@@ -3,6 +3,7 @@ import { realpathSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import type { Diagnostic, Inventory } from "@kanon-ui/core";
+import { KanonError } from "@kanon-ui/core";
 
 export interface ChangedFilesResult {
   gitRoot: string;
@@ -57,8 +58,10 @@ export function getChangedFiles(rootDir: string, baseRef?: string): ChangedFiles
   if (baseRef !== undefined) {
     const trimmed = baseRef.trim();
     if (trimmed.length === 0 || trimmed.startsWith("-")) {
-      throw new Error(
+      throw new KanonError(
+        "KANON_GIT_BAD_REF",
         `Invalid git base ref "${baseRef}": ref must be a non-empty revision name not starting with "-".`,
+        { hint: "Pass a valid branch, tag, or commit SHA (e.g. --changed origin/main)." },
       );
     }
   }
@@ -68,7 +71,14 @@ export function getChangedFiles(rootDir: string, baseRef?: string): ChangedFiles
     gitRoot = canonicalizePath(runGit(["rev-parse", "--show-toplevel"], absRoot).trim());
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(`--changed requires a Git repository at "${absRoot}": ${msg}`, { cause: err });
+    throw new KanonError(
+      "KANON_GIT_NOT_REPO",
+      `--changed requires a Git repository at "${absRoot}".`,
+      {
+        hint: "Initialize Git or run without --changed.",
+        cause: err instanceof Error ? err : new Error(msg),
+      },
+    );
   }
 
   const rawGitPaths = new Set<string>();
@@ -79,8 +89,10 @@ export function getChangedFiles(rootDir: string, baseRef?: string): ChangedFiles
     try {
       runGit(["rev-parse", "--verify", `${ref}^{commit}`], gitRoot);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(`Unknown git base ref "${ref}": ${msg}`, { cause: err });
+      throw new KanonError("KANON_GIT_BAD_REF", `Unknown git base ref "${ref}".`, {
+        hint: "Verify the ref exists locally (e.g. git fetch origin) or omit the ref to diff against HEAD.",
+        cause: err,
+      });
     }
 
     let diffTarget = ref;

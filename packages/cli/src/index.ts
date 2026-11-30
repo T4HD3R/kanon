@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import {
@@ -7,9 +7,12 @@ import {
   CHECK_REPORT_SCHEMA_VERSION,
   type CheckReport,
   type Diagnostic,
+  type ErrorReport,
   KANON_PATHS,
   type KanonConfig,
   KanonConfigSchema,
+  KanonError,
+  type KanonErrorCode,
 } from "@kanon-ui/core";
 import {
   applyBaseline,
@@ -30,7 +33,7 @@ import {
   syncAgentsDoc,
   syncDesignDoc,
 } from "@kanon-ui/scanner";
-import { Command } from "commander";
+import { Command, CommanderError } from "commander";
 import pc from "picocolors";
 
 let cachedCliVersion: string | undefined;
@@ -109,15 +112,56 @@ function normalizeInspectArgv(
   return [...head, ...optionTokens, "--", cssTokenTarget];
 }
 
-function loadConfig(cwd: string): KanonConfig {
+function assertValidCwd(cwd: string): string {
   const absCwd = path.resolve(cwd);
+  if (!existsSync(absCwd)) {
+    throw new KanonError("KANON_INVALID_CWD", `Target directory does not exist: "${absCwd}".`, {
+      hint: "Verify the --cwd path exists and points to a frontend workspace directory.",
+    });
+  }
+  let isDir = false;
+  try {
+    isDir = statSync(absCwd).isDirectory();
+  } catch {
+    isDir = false;
+  }
+  if (!isDir) {
+    throw new KanonError(
+      "KANON_INVALID_CWD",
+      `Target --cwd path is not a directory: "${absCwd}".`,
+      {
+        hint: "Pass a directory path to --cwd.",
+      },
+    );
+  }
+  return absCwd;
+}
+
+function loadConfig(cwd: string): KanonConfig {
+  const absCwd = assertValidCwd(cwd);
   const configPath = path.resolve(absCwd, KANON_PATHS.config);
   if (existsSync(configPath)) {
-    const raw = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
-    return KanonConfigSchema.parse(raw);
+    try {
+      const raw = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
+      return KanonConfigSchema.parse(raw);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new KanonError("KANON_INVALID_CONFIG", `Invalid ${KANON_PATHS.config}: ${msg}`, {
+        hint: "Fix syntax or schema errors in .kanon/config.json.",
+        cause: err,
+      });
+    }
   }
 
-  return discoverProjectConfig(absCwd).config;
+  try {
+    return discoverProjectConfig(absCwd).config;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new KanonError("KANON_INVALID_CONFIG", msg, {
+      hint: "Fix invalid JSON in components.json or tsconfig.json.",
+      cause: err,
+    });
+  }
 }
 
 function loadBaseline(cwd: string): Baseline | undefined {
@@ -125,8 +169,16 @@ function loadBaseline(cwd: string): Baseline | undefined {
   if (!existsSync(baselinePath)) {
     return undefined;
   }
-  const raw = JSON.parse(readFileSync(baselinePath, "utf8")) as unknown;
-  return BaselineSchema.parse(raw);
+  try {
+    const raw = JSON.parse(readFileSync(baselinePath, "utf8")) as unknown;
+    return BaselineSchema.parse(raw);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new KanonError("KANON_INVALID_BASELINE", `Invalid ${KANON_PATHS.baseline}: ${msg}`, {
+      hint: "Regenerate the baseline with `kanon check --update-baseline`.",
+      cause: err,
+    });
+  }
 }
 
 function writeCacheFiles(absCwd: string, inventory: unknown, contextMarkdown: string): void {
@@ -139,6 +191,12 @@ function writeCacheFiles(absCwd: string, inventory: unknown, contextMarkdown: st
     "utf8",
   );
   writeFileSync(path.resolve(absCwd, KANON_PATHS.context), contextMarkdown, "utf8");
+}
+
+function formatLoc(loc: { file: string; line: number; column?: number | undefined }): string {
+  return loc.column !== undefined
+    ? `${loc.file}:${loc.line}:${loc.column}`
+    : `${loc.file}:${loc.line}`;
 }
 
 function formatDiagnostics(diagnostics: readonly Diagnostic[]): void {
@@ -170,12 +228,16 @@ function formatDiagnostics(diagnostics: readonly Diagnostic[]): void {
     const shown = items.slice(0, maxItems);
 
     for (const item of shown) {
-      console.log(`  ${pc.cyan(`${item.file}:${item.line}`)} — ${item.message}`);
-      if (item.locations && item.locations.length > 1) {
-        const preview = item.locations
-          .slice(0, 4)
-          .map((loc) => `${loc.file}:${loc.line}`)
-          .join(", ");
+      console.log(`  ${pc.cyan(formatLoc(item))} — ${item.message}`);
+      if (item.newLocations && item.newLocations.length > 0) {
+        const preview = item.newLocations.slice(0, 4).map(formatLoc).join(", ");
+        const more =
+          item.newLocations.length > 4 ? ` (+${item.newLocations.length - 4} more in --json)` : "";
+        console.log(
+          `    ${pc.yellow(`New locations (${item.newLocations.length}): ${preview}${more}`)}`,
+        );
+      } else if (item.locations && item.locations.length > 1) {
+        const preview = item.locations.slice(0, 4).map(formatLoc).join(", ");
         const more =
           item.locations.length > 4
             ? ` (+${item.locations.length - 4} more in --json/--sarif)`
@@ -263,6 +325,64 @@ function formatInspectResult(result: InspectResult): void {
   }
 }
 
+type CheckOutputFormat = "text" | "json" | "sarif";
+
+function resolveCheckFormat(options: {
+  json: boolean;
+  sarif: boolean;
+  format?: string | undefined;
+}): CheckOutputFormat {
+  if (options.json && options.sarif) {
+    throw new KanonError(
+      "KANON_CONFLICTING_FLAGS",
+      "Cannot combine --json and --sarif; choose a single output format.",
+      { hint: "Use either --json, --sarif, or --format <text|json|sarif>." },
+    );
+  }
+  if (options.format !== undefined) {
+    const lower = options.format.toLowerCase();
+    if (lower !== "text" && lower !== "json" && lower !== "sarif") {
+      throw new KanonError(
+        "KANON_CONFLICTING_FLAGS",
+        `Invalid --format value "${options.format}". Expected one of: text, json, sarif.`,
+      );
+    }
+    if ((options.json && lower !== "json") || (options.sarif && lower !== "sarif")) {
+      throw new KanonError(
+        "KANON_CONFLICTING_FLAGS",
+        `Cannot combine --format ${lower} with ${options.json ? "--json" : "--sarif"}.`,
+      );
+    }
+    return lower;
+  }
+  if (options.sarif) {
+    return "sarif";
+  }
+  if (options.json) {
+    return "json";
+  }
+  return "text";
+}
+
+function argvRequestsStructuredOutput(argv: readonly string[]): boolean {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i] ?? "";
+    if (arg === "--json" || arg === "--sarif") {
+      return true;
+    }
+    if (arg === "--format") {
+      const next = argv[i + 1]?.toLowerCase();
+      if (next === "json" || next === "sarif") {
+        return true;
+      }
+    }
+    if (arg === "--format=json" || arg === "--format=sarif") {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function createProgram(): Command {
   const version = getCliVersion();
   const program = new Command();
@@ -294,7 +414,7 @@ export function createProgram(): Command {
         agents: boolean;
         json: boolean;
       }) => {
-        const absCwd = path.resolve(options.cwd);
+        const absCwd = assertValidCwd(options.cwd);
         const workspaceRoot = findWorkspaceRoot(absCwd);
         const configPath = path.resolve(absCwd, KANON_PATHS.config);
         const baselinePath = path.resolve(absCwd, KANON_PATHS.baseline);
@@ -324,7 +444,7 @@ export function createProgram(): Command {
           options.baseline || (options.yes && !existsSync(baselinePath) && diagnostics.length > 0);
         let baselineWrittenCount: number | undefined;
         if (shouldWriteBaseline) {
-          const nextBaseline = createBaseline(diagnostics);
+          const nextBaseline = createBaseline(diagnostics, { rootDir: inventory.root });
           mkdirSync(path.dirname(baselinePath), { recursive: true });
           writeFileSync(baselinePath, `${JSON.stringify(nextBaseline, null, 2)}\n`, "utf8");
           baselineWrittenCount = nextBaseline.entries.length;
@@ -425,7 +545,7 @@ export function createProgram(): Command {
     .option("--write", "Write derived inventory.json and context.md to .kanon/.cache/", false)
     .option("--json", "Output raw inventory JSON", false)
     .action(async (options: { cwd: string; write: boolean; json: boolean }) => {
-      const absCwd = path.resolve(options.cwd);
+      const absCwd = assertValidCwd(options.cwd);
       const config = loadConfig(absCwd);
       const { inventory, diagnostics, contextMarkdown } = await scanRepository(absCwd, config);
 
@@ -475,7 +595,7 @@ export function createProgram(): Command {
     .option("--cwd <dir>", "Target frontend directory", ".")
     .option("--json", "Output structured inspection JSON", false)
     .action(async (target: string, options: { cwd: string; json: boolean }) => {
-      const absCwd = path.resolve(options.cwd);
+      const absCwd = assertValidCwd(options.cwd);
       const config = loadConfig(absCwd);
       const { inventory, diagnostics } = await scanRepository(absCwd, config);
       const result = inspectTarget(inventory, diagnostics, target, config);
@@ -502,7 +622,7 @@ export function createProgram(): Command {
     )
     .option("--json", "Output sync result JSON", false)
     .action(async (options: { cwd: string; initBlock: boolean; json: boolean }) => {
-      const absCwd = path.resolve(options.cwd);
+      const absCwd = assertValidCwd(options.cwd);
       const workspaceRoot = findWorkspaceRoot(absCwd);
       const config = loadConfig(absCwd);
       const firstScan = await scanRepository(absCwd, config);
@@ -565,36 +685,68 @@ export function createProgram(): Command {
     .option("--update-baseline", "Freeze current findings into .kanon/baseline.json", false)
     .option("--no-baseline", "Ignore .kanon/baseline.json and report all findings")
     .option(
+      "--fail-on-regression",
+      "Exit with code 1 when any baselined finding regresses beyond its frozen watermark (even warn-tier)",
+      false,
+    )
+    .option(
+      "--allow-empty",
+      "Allow exit 0 when 0 source files, no CSS entry, and no UI primitives are detected",
+      false,
+    )
+    .option(
       "--html [path]",
       "Write a self-contained HTML report (defaults to .kanon/.cache/report.html)",
     )
+    .option("--format <format>", "Output format: text, json, or sarif")
     .option("--json", "Output versioned machine-readable JSON (schemaVersion: 1)", false)
     .option("--sarif", "Output standard SARIF 2.1.0 JSON", false)
     .action(
       async (options: {
         cwd: string;
-        changed?: boolean | string;
+        changed?: boolean | string | undefined;
         updateBaseline: boolean;
         baseline: boolean;
-        html?: boolean | string;
+        failOnRegression: boolean;
+        allowEmpty: boolean;
+        html?: boolean | string | undefined;
+        format?: string | undefined;
         json: boolean;
         sarif: boolean;
       }) => {
+        const format = resolveCheckFormat(options);
+
         if (options.updateBaseline && options.changed !== undefined) {
-          throw new Error(
+          throw new KanonError(
+            "KANON_CONFLICTING_FLAGS",
             "--update-baseline cannot be combined with --changed; baselines must be generated from a full repository scan.",
           );
         }
 
-        const absCwd = path.resolve(options.cwd);
+        const absCwd = assertValidCwd(options.cwd);
         const workspaceRoot = findWorkspaceRoot(absCwd);
         const config = loadConfig(absCwd);
         const { inventory, diagnostics } = await scanRepository(absCwd, config);
 
+        if (
+          !options.allowEmpty &&
+          inventory.files.length === 0 &&
+          !inventory.cssEntry &&
+          inventory.primitives.length === 0
+        ) {
+          throw new KanonError(
+            "KANON_NO_SURFACE",
+            `No scannable UI surface found at "${absCwd}" (0 source files, no CSS entry, and no UI primitives detected).`,
+            {
+              hint: "Check --cwd, configure .kanon/config.json, or pass --allow-empty if this directory is intentionally empty.",
+            },
+          );
+        }
+
         if (options.updateBaseline) {
           const baselinePath = path.resolve(absCwd, KANON_PATHS.baseline);
           mkdirSync(path.dirname(baselinePath), { recursive: true });
-          const nextBaseline = createBaseline(diagnostics);
+          const nextBaseline = createBaseline(diagnostics, { rootDir: inventory.root });
           writeFileSync(baselinePath, `${JSON.stringify(nextBaseline, null, 2)}\n`, "utf8");
           console.log(
             `${pc.green("✓")} Frozen ${nextBaseline.entries.length} finding(s) into ${KANON_PATHS.baseline}`,
@@ -607,7 +759,7 @@ export function createProgram(): Command {
         if (options.baseline) {
           const baseline = loadBaseline(absCwd);
           if (baseline) {
-            baselineDiff = applyBaseline(diagnostics, baseline);
+            baselineDiff = applyBaseline(diagnostics, baseline, { rootDir: inventory.root });
             activeDiagnostics = baselineDiff.active;
           }
         }
@@ -642,7 +794,11 @@ export function createProgram(): Command {
         const errCount = activeDiagnostics.filter((d) => d.severity === "error").length;
         const warnCount = activeDiagnostics.filter((d) => d.severity === "warn").length;
         const advCount = activeDiagnostics.filter((d) => d.severity === "advisory").length;
+        const regressionCount = activeDiagnostics.filter((d) => d.regression !== undefined).length;
         const usedPrims = inventory.primitives.filter((p) => p.usageCount > 0).length;
+
+        const failOnRegression = options.failOnRegression || config.failOn.includes("regression");
+        const shouldFail = errCount > 0 || (failOnRegression && regressionCount > 0);
 
         const report: CheckReport = {
           schemaVersion: CHECK_REPORT_SCHEMA_VERSION,
@@ -664,28 +820,28 @@ export function createProgram(): Command {
               ? {
                   baselined: baselineDiff.baselined.length,
                   resolved: baselineDiff.resolved.length,
+                  regressions: regressionCount,
                 }
               : {}),
           },
           diagnostics: activeDiagnostics,
         };
 
-        if (options.sarif) {
+        if (format === "sarif") {
           console.log(
             JSON.stringify(renderSarifReport(report, { repoRoot: workspaceRoot }), null, 2),
           );
-        } else if (options.json) {
+        } else if (format === "json") {
           console.log(JSON.stringify(report, null, 2));
         } else {
           const changedTag = changedInfo
             ? ` ${pc.cyan(`[changed: ${changedInfo.files.length} file(s)${changedInfo.baseRef ? ` vs ${changedInfo.baseRef}` : ""}]`)}`
             : "";
-          const statusBadge =
-            errCount > 0
-              ? pc.red("FAIL")
-              : warnCount > 0
-                ? pc.yellow("PASS (with warnings)")
-                : pc.green("PASS");
+          const statusBadge = shouldFail
+            ? pc.red("FAIL")
+            : warnCount > 0
+              ? pc.yellow("PASS (with warnings)")
+              : pc.green("PASS");
 
           console.log(
             `${pc.bold("kanon check")} ${statusBadge} ${pc.dim(`(${inventory.durationMs}ms)`)}${changedTag}`,
@@ -694,7 +850,7 @@ export function createProgram(): Command {
             `  ${pc.dim("Scope:")}   ${inventory.files.length} files · ${usedPrims}/${inventory.primitives.length} primitives used · ${inventory.cssTokens.length} CSS tokens`,
           );
           console.log(
-            `  ${pc.dim("Results:")} ${pc.red(`${errCount} error(s)`)} · ${pc.yellow(`${warnCount} warning(s)`)} · ${pc.blue(`${advCount} advisory`)}${baselineDiff ? pc.dim(` (${baselineDiff.baselined.length} baselined, ${baselineDiff.resolved.length} resolved)`) : ""}`,
+            `  ${pc.dim("Results:")} ${pc.red(`${errCount} error(s)`)} · ${pc.yellow(`${warnCount} warning(s)`)} · ${pc.blue(`${advCount} advisory`)}${baselineDiff ? pc.dim(` (${baselineDiff.baselined.length} baselined, ${baselineDiff.resolved.length} resolved${regressionCount > 0 ? `, ${regressionCount} regression(s)` : ""})`) : ""}`,
           );
 
           if (activeDiagnostics.length === 0) {
@@ -708,7 +864,7 @@ export function createProgram(): Command {
           }
         }
 
-        if (errCount > 0) {
+        if (shouldFail) {
           process.exitCode = 1;
         }
       },
@@ -725,4 +881,79 @@ export function createProgram(): Command {
   };
 
   return program;
+}
+
+/**
+ * Top-level CLI runner enforcing the 3-way exit-code contract:
+ * - 0: pass
+ * - 1: gate failure (errors, or regressions when `--fail-on-regression` is enabled) or inspect not-found
+ * - 2: usage, configuration, or runtime error (emits structured ErrorReport JSON in `--json`/`--sarif` mode)
+ */
+export async function runCli(argv: readonly string[] = process.argv): Promise<void> {
+  const structured = argvRequestsStructuredOutput(argv);
+  const program = createProgram();
+  program.exitOverride();
+  for (const cmd of program.commands) {
+    cmd.exitOverride();
+    if (structured) {
+      cmd.configureOutput({ writeErr: () => {} });
+    }
+  }
+  if (structured) {
+    program.configureOutput({ writeErr: () => {} });
+  }
+
+  try {
+    await program.parseAsync(argv);
+  } catch (err) {
+    if (err instanceof CommanderError) {
+      if (err.exitCode === 0) {
+        return;
+      }
+      const code: KanonErrorCode = "KANON_CONFLICTING_FLAGS";
+      const message = err.message.replace(/^error:\s*/i, "").trim();
+      if (structured) {
+        const envelope: ErrorReport = {
+          schemaVersion: CHECK_REPORT_SCHEMA_VERSION,
+          error: { code, message },
+        };
+        console.log(JSON.stringify(envelope, null, 2));
+      } else {
+        console.error(`${pc.red("✗")} [${code}] ${message}`);
+      }
+      process.exitCode = 2;
+      return;
+    }
+
+    const kanonErr =
+      err instanceof KanonError
+        ? err
+        : new KanonError("KANON_RUNTIME_ERROR", err instanceof Error ? err.message : String(err), {
+            cause: err,
+          });
+
+    if (structured) {
+      const envelope: ErrorReport = {
+        schemaVersion: CHECK_REPORT_SCHEMA_VERSION,
+        error: {
+          code: kanonErr.code,
+          message: kanonErr.message,
+          ...(kanonErr.hint ? { hint: kanonErr.hint } : {}),
+        },
+      };
+      console.log(JSON.stringify(envelope, null, 2));
+    } else {
+      console.error(`${pc.red("✗")} [${kanonErr.code}] ${kanonErr.message}`);
+      if (kanonErr.hint) {
+        console.error(`  ${pc.dim("Hint:")} ${kanonErr.hint}`);
+      }
+      const debugEnv = process.env["DEBUG"] ?? "";
+      if (debugEnv.split(/[,\s]+/).some((tok) => tok === "kanon" || tok === "*")) {
+        if (kanonErr.stack) {
+          console.error(kanonErr.stack);
+        }
+      }
+    }
+    process.exitCode = 2;
+  }
 }

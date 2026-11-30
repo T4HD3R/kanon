@@ -2,7 +2,12 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CHECK_REPORT_SCHEMA_VERSION, CheckReportSchema, KanonConfigSchema } from "@kanon-ui/core";
+import {
+  CHECK_REPORT_SCHEMA_VERSION,
+  CheckReportSchema,
+  KanonConfigSchema,
+  KanonError,
+} from "@kanon-ui/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   applyBaseline,
@@ -567,9 +572,81 @@ describe("@kanon-ui/scanner", () => {
     ]);
     expect(diff.active[0]?.items).toEqual(["--new-drift"]);
     expect(diff.active[1]?.message).toContain("+1 over baselined 5");
+    expect(diff.regressions).toHaveLength(2);
+    expect(diff.regressions[0]?.regression).toEqual({ baselined: 1, current: 2, delta: 1 });
+    expect(diff.regressions[1]?.regression).toEqual({ baselined: 5, current: 6, delta: 1 });
+    // Legacy baseline without `locationKeys` falls back to trailing `delta` occurrence(s)
+    expect(diff.active[1]?.newLocations).toEqual([{ file: "src/App.tsx", line: 10 }]);
     expect(diff.resolved.map((e) => e.fingerprint)).toEqual([
       "kanon/shadow-ui::src/styles/global.css::.cf-panel",
     ]);
+  });
+
+  it("pinpoints exact newLocations across line shifts using baseline locationKeys", () => {
+    const repo = createFixtureRepo({
+      "src/App.tsx": [
+        "export function App() {",
+        "  return (",
+        "    <div>",
+        '      <span className="text-[11px]">A</span>',
+        '      <span className="text-[11px]">B</span>',
+        "    </div>",
+        "  );",
+        "}",
+      ].join("\n"),
+    });
+
+    const initialDiag = {
+      ruleId: "kanon/repeated-arbitrary-value",
+      severity: "warn" as const,
+      file: "src/App.tsx",
+      line: 4,
+      fingerprint: "kanon/repeated-arbitrary-value::text-[11px]",
+      message: "Repeated 2 times",
+      locations: [
+        { file: "src/App.tsx", line: 4 },
+        { file: "src/App.tsx", line: 5 },
+      ],
+    };
+    const baseline = createBaseline([initialDiag], { rootDir: repo });
+    expect(baseline.entries[0]?.locationKeys).toHaveLength(2);
+
+    // Insert header lines (shifting A/B down) AND add a brand-new occurrence NEW_C in the middle
+    writeFileSync(
+      path.join(repo, "src/App.tsx"),
+      [
+        "// banner comment line 1",
+        "// banner comment line 2",
+        "export function App() {",
+        "  return (",
+        "    <div>",
+        '      <span className="text-[11px]">A</span>',
+        '      <span className="text-[11px]">NEW_C</span>',
+        '      <span className="text-[11px]">B</span>',
+        "    </div>",
+        "  );",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const nextDiag = {
+      ...initialDiag,
+      line: 6,
+      message: "Repeated 3 times",
+      locations: [
+        { file: "src/App.tsx", line: 6 },
+        { file: "src/App.tsx", line: 7 },
+        { file: "src/App.tsx", line: 8 },
+      ],
+    };
+
+    const diff = applyBaseline([nextDiag], baseline, { rootDir: repo });
+    expect(diff.regressions).toHaveLength(1);
+    expect(diff.regressions[0]?.regression).toEqual({ baselined: 2, current: 3, delta: 1 });
+    expect(diff.regressions[0]?.file).toBe("src/App.tsx");
+    expect(diff.regressions[0]?.line).toBe(7);
+    expect(diff.regressions[0]?.newLocations).toEqual([{ file: "src/App.tsx", line: 7 }]);
   });
 
   it("renders untruncated semantic-grouped context.md with resolved import paths", async () => {
@@ -750,10 +827,32 @@ describe("@kanon-ui/scanner", () => {
       ),
     ).toBe(true);
 
-    // Reject option-like base refs and non-git directories loudly
-    expect(() => getChangedFiles(repo, "--output=/tmp/evil")).toThrow(/Invalid git base ref/i);
+    // Reject option-like base refs and non-git directories loudly with typed KanonError codes
+    try {
+      getChangedFiles(repo, "--output=/tmp/evil");
+      expect.unreachable("Expected Invalid git base ref error");
+    } catch (err) {
+      expect(err).toBeInstanceOf(KanonError);
+      expect((err as KanonError).code).toBe("KANON_GIT_BAD_REF");
+      expect((err as Error).message).toMatch(/Invalid git base ref/i);
+    }
+    try {
+      getChangedFiles(repo, "nonexistent-ref-xyz");
+      expect.unreachable("Expected Unknown git base ref error");
+    } catch (err) {
+      expect(err).toBeInstanceOf(KanonError);
+      expect((err as KanonError).code).toBe("KANON_GIT_BAD_REF");
+      expect((err as Error).message).toMatch(/Unknown git base ref/i);
+    }
     const nonGit = createFixtureRepo({ "a.txt": "hi" });
-    expect(() => getChangedFiles(nonGit)).toThrow(/Git repository/i);
+    try {
+      getChangedFiles(nonGit);
+      expect.unreachable("Expected Git repository error");
+    } catch (err) {
+      expect(err).toBeInstanceOf(KanonError);
+      expect((err as KanonError).code).toBe("KANON_GIT_NOT_REPO");
+      expect((err as Error).message).toMatch(/Git repository/i);
+    }
   });
 
   it("detects sibling tooling and idempotently syncs managed AGENTS.md block within boundary", () => {
