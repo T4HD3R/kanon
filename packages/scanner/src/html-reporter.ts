@@ -90,6 +90,7 @@ export function renderHtmlReport(input: HtmlReportInput): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Kanon Report — ${escapeHtml(inventory.root)}</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 256 256'%3E%3Crect width='256' height='256' rx='56' fill='%2309090B'/%3E%3Cg transform='translate(35.8,35.8) scale(0.72)'%3E%3Cpath fill='%23F25438' d='M16 92 H80 L132 40 H240 V84 H148 L96 136 H16 Z'/%3E%3Cpath fill='%23FAFAFA' d='M240 164 H176 L124 216 H16 V172 H108 L160 120 H240 Z'/%3E%3C/g%3E%3C/svg%3E" />
   <style>
     :root {
       color-scheme: light dark;
@@ -98,6 +99,7 @@ export function renderHtmlReport(input: HtmlReportInput): string {
       --surface-subtle: #f4f4f5;
       --border: #e4e4e7;
       --text: #18181b;
+      --brand: #d9381e;
       --muted: #52525b;
       --err: #dc2626;
       --err-bg: #fef2f2;
@@ -114,6 +116,7 @@ export function renderHtmlReport(input: HtmlReportInput): string {
         --surface-subtle: #18181b;
         --border: #27272a;
         --text: #f4f4f5;
+        --brand: #f25438;
         --muted: #a1a1aa;
         --err: #f87171;
         --err-bg: #450a0a;
@@ -134,6 +137,8 @@ export function renderHtmlReport(input: HtmlReportInput): string {
     }
     .wrap { max-width: 1120px; margin: 0 auto; }
     header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 0.75rem; border-bottom: 1px solid var(--border); padding-bottom: 1rem; margin-bottom: 1.5rem; }
+    .brand { display: flex; align-items: center; gap: 0.625rem; }
+    .brand svg { width: 22px; height: 22px; flex-shrink: 0; }
     h1 { margin: 0; font-size: 1.25rem; font-weight: 650; letter-spacing: -0.02em; }
     .meta { color: var(--muted); font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem; margin-bottom: 1.5rem; }
@@ -171,7 +176,13 @@ export function renderHtmlReport(input: HtmlReportInput): string {
   <div class="wrap">
     <header>
       <div>
-        <h1>Kanon Design System Report</h1>
+        <div class="brand">
+          <svg viewBox="0 0 256 256" aria-hidden="true">
+            <path fill="var(--brand)" d="M28 96 H85 L133 48 H228 V88 H151 L103 136 H28 Z"/>
+            <path fill="currentColor" d="M228 160 H171 L123 208 H28 V168 H105 L153 120 H228 Z"/>
+          </svg>
+          <h1>Kanon Design System Report</h1>
+        </div>
         <div class="meta">${escapeHtml(inventory.root)}</div>
       </div>
       <div class="meta">${inventory.files.length} files · ${inventory.cssTokens.length} CSS tokens · ${inventory.durationMs}ms</div>

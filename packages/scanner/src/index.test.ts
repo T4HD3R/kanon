@@ -211,6 +211,9 @@ describe("@kanon-ui/scanner", () => {
     });
     expect(html).toContain("DESIGN.md:3");
     expect(html).toContain("kanon sync");
+    expect(html).toContain("--brand: #d9381e;");
+    expect(html).toContain('rel="icon"');
+    expect(html).toContain('fill="var(--brand)"');
   });
 
   it("auto-discovers Next.js App Router without src/ via components.json and resolves barrel UI imports", async () => {
