@@ -2,8 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   AssetManifestSchema,
   BaselineSchema,
+  ErrorReportSchema,
+  generateReportJsonSchema,
   KANON_PATHS,
   KanonConfigSchema,
+  KanonError,
+  ReportEnvelopeSchema,
   UiSpecSchema,
 } from "./index.js";
 
@@ -99,5 +103,34 @@ describe("@kanon-ui/core schemas", () => {
     expect(baseline.entries).toHaveLength(2);
     expect(baseline.entries[0]?.items).toEqual(["--accent-text", "--primary"]);
     expect(baseline.entries[1]?.count).toBe(5);
+  });
+
+  it("validates KanonError, ErrorReportSchema, failOn defaults, and JSON Schema generation", () => {
+    const config = KanonConfigSchema.parse({});
+    expect(config.failOn).toEqual(["error"]);
+
+    const cause = new Error("ENOENT");
+    const err = new KanonError("KANON_INVALID_CWD", "Missing cwd", {
+      hint: "Pass an existing directory.",
+      cause,
+    });
+    expect(err.name).toBe("KanonError");
+    expect(err.code).toBe("KANON_INVALID_CWD");
+    expect(err.hint).toBe("Pass an existing directory.");
+    expect(err.cause).toBe(cause);
+
+    const errorReport = ErrorReportSchema.parse({
+      schemaVersion: 1,
+      error: {
+        code: err.code,
+        message: err.message,
+        hint: err.hint,
+      },
+    });
+    expect(ReportEnvelopeSchema.parse(errorReport)).toEqual(errorReport);
+
+    const schema = generateReportJsonSchema();
+    expect(schema["$schema"]).toBe("https://json-schema.org/draft/2020-12/schema");
+    expect(Array.isArray(schema["anyOf"])).toBe(true);
   });
 });
