@@ -245,7 +245,11 @@ function formatDiagnostics(diagnostics: readonly Diagnostic[]): void {
         console.log(`    ${pc.dim(`Locations (${item.locations.length}): ${preview}${more}`)}`);
       }
       if (item.fix) {
-        const cmdPart = item.fix.command ? `${pc.green(item.fix.command)} — ` : "";
+        const fixCmd =
+          "command" in item.fix && typeof item.fix.command === "string"
+            ? item.fix.command
+            : undefined;
+        const cmdPart = fixCmd ? `${pc.green(fixCmd)} — ` : "";
         console.log(`    ${pc.dim("→ Fix:")} ${cmdPart}${pc.dim(item.fix.summary)}`);
       } else if (item.suggestion) {
         console.log(`    ${pc.dim(`→ ${item.suggestion}`)}`);
@@ -316,6 +320,20 @@ function formatInspectResult(result: InspectResult): void {
   }
   if (result.references.length > 15) {
     console.log(`    ${pc.dim(`... +${result.references.length - 15} more file(s)`)}`);
+  }
+  if (result.utilityUsages && result.totalUtilityUsages > 0) {
+    console.log(
+      `  ${pc.dim("Utilities:")} ${result.totalUtilityUsages} class usage(s) across ${result.utilityUsages.files.length} file(s)`,
+    );
+    for (const usage of result.utilityUsages.files.slice(0, 15)) {
+      const classes = usage.utilities.slice(0, 4).join(", ");
+      const linesStr = usage.lines.slice(0, 6).join(", ");
+      const suffix = usage.lines.length > 6 ? `, +${usage.lines.length - 6}` : "";
+      console.log(`    - ${pc.cyan(usage.file)} [${classes}] (L${linesStr}${suffix})`);
+    }
+    if (result.utilityUsages.files.length > 15) {
+      console.log(`    ${pc.dim(`... +${result.utilityUsages.files.length - 15} more file(s)`)}`);
+    }
   }
   if (result.relatedDiagnostics.length > 0) {
     console.log(`  ${pc.dim("Findings:")}`);
