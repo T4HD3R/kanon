@@ -700,7 +700,7 @@ describe("@kanon-ui/scanner", () => {
     git(["config", "user.email", "test@kanon.dev"]);
     git(["config", "user.name", "Kanon Test"]);
     git(["add", "."]);
-    git(["commit", "-m", "initial"]);
+    git(["commit", "--no-gpg-sign", "--no-verify", "-m", "initial"]);
 
     // Add an untracked UI file with an undefined token; Legacy.tsx remains untouched
     writeFileSync(
@@ -731,7 +731,7 @@ describe("@kanon-ui/scanner", () => {
       "utf8",
     );
     git(["add", "src/UntouchedRef.tsx"]);
-    git(["commit", "-m", "add ref"]);
+    git(["commit", "--no-gpg-sign", "--no-verify", "-m", "add ref"]);
     // Keep only global.css modified in working tree
     rmSync(path.join(repo, "src/NewView.tsx"));
     writeFileSync(path.join(repo, "src/styles/global.css"), ":root { --other: #222; }\n", "utf8");
