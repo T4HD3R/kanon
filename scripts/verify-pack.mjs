@@ -27,7 +27,7 @@ const tarCmd = process.platform === "win32" ? "tar.exe" : "tar";
 function run(cmd, args, cwd, extraEnv = {}) {
   const isWinShim = process.platform === "win32" && (cmd === "pnpm" || cmd === "npm");
   const execCmd = isWinShim ? (process.env.ComSpec ?? "cmd.exe") : cmd;
-  const execArgs = isWinShim ? ["/d", "/c", `${cmd}.cmd`, ...args] : args;
+  const execArgs = isWinShim ? ["/d", "/c", cmd, ...args] : args;
   return execFileSync(execCmd, execArgs, {
     cwd,
     encoding: "utf8",

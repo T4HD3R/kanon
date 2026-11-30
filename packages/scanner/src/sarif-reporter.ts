@@ -82,7 +82,7 @@ function normalizeSarifUri(file: string, reportRoot: string, repoRoot?: string):
   }
   const abs = path.resolve(reportRoot, file);
   const rel = path.relative(path.resolve(repoRoot), abs).replace(/\\/g, "/");
-  if (rel.length > 0 && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+  if (rel.length > 0 && rel !== ".." && !rel.startsWith("../") && !path.isAbsolute(rel)) {
     return rel;
   }
   return norm;

@@ -4,7 +4,12 @@ import type { PrimitiveRecord, ScannedFileRecord, TokenReferenceRecord } from "@
 import { parseSync, Visitor } from "oxc-parser";
 import { type PathAliasMapping, resolveAliasSpecifier } from "./config-discovery.js";
 import { type InlineIgnoreMap, isRuleIgnoredAtLine, parseInlineIgnores } from "./ignore.js";
-import { buildLineIndex, offsetToLine, stripCommentsPreservingLines } from "./line-index.js";
+import {
+  buildLineIndex,
+  maskSpansPreservingLines,
+  offsetToLine,
+  stripCommentsPreservingLines,
+} from "./line-index.js";
 
 const RAW_INTERACTIVE_TAGS = new Set(["button", "input", "select", "textarea", "table"]);
 const ARBITRARY_TW_REGEX =
@@ -110,11 +115,12 @@ function extractVariantsFromObject(optionsArg: unknown, variants: Set<string>): 
 function extractPrimitiveMeta(
   sourceText: string,
   filename: string,
-  utf8LineStarts: readonly number[],
+  lineStarts: readonly number[],
 ): {
   exports: string[];
   variants: string[];
   firstExportLine: number;
+  cleanedSource: string;
 } {
   const parsed = parseSync(filename, sourceText);
   const exports = new Set<string>();
@@ -123,7 +129,7 @@ function extractPrimitiveMeta(
 
   for (const exp of parsed.module.staticExports) {
     if (firstExportLine === 1) {
-      firstExportLine = offsetToLine(utf8LineStarts, exp.start);
+      firstExportLine = offsetToLine(lineStarts, exp.start);
     }
     for (const entry of exp.entries) {
       if (entry.exportName.name) {
@@ -151,6 +157,7 @@ function extractPrimitiveMeta(
     exports: [...exports].toSorted(),
     variants: [...variants].toSorted(),
     firstExportLine,
+    cleanedSource: maskSpansPreservingLines(sourceText, parsed.comments),
   };
 }
 
@@ -170,9 +177,13 @@ export function scanPrimitiveFile(rootDir: string, absPath: string): PrimitiveSc
   const lineStarts = buildLineIndex(source);
   const relPath = normalizeRelPath(rootDir, absPath);
   const name = path.basename(absPath, path.extname(absPath));
-  const { exports, variants, firstExportLine } = extractPrimitiveMeta(source, absPath, lineStarts);
-  const definedInlineTokens = extractInlineTokenAssignments(source);
-  const tokenReferences = extractSourceTokenReferences(source, relPath, lineStarts, ignores);
+  const { exports, variants, firstExportLine, cleanedSource } = extractPrimitiveMeta(
+    source,
+    absPath,
+    lineStarts,
+  );
+  const definedInlineTokens = extractInlineTokenAssignments(cleanedSource);
+  const tokenReferences = extractSourceTokenReferences(cleanedSource, relPath, lineStarts, ignores);
 
   return {
     record: {
@@ -214,32 +225,31 @@ export interface FileScanContribution {
   ignoredStateSoup: boolean;
 }
 
-function extractInlineTokenAssignments(source: string): string[] {
-  const cleaned = stripCommentsPreservingLines(source, true);
+function extractInlineTokenAssignments(cleanedSource: string): string[] {
   const found = new Set<string>();
-  for (const match of cleaned.matchAll(/["'](--[a-zA-Z0-9_-]+)["']\s*:/g)) {
+  for (const match of cleanedSource.matchAll(/["'](--[a-zA-Z0-9_-]+)["']\s*:/g)) {
     if (match[1]) {
       found.add(match[1]);
     }
   }
-  for (const match of cleaned.matchAll(/style\s*=\s*["'][^"']*?(--[a-zA-Z0-9_-]+)\s*:/g)) {
+  for (const match of cleanedSource.matchAll(/style\s*=\s*["'][^"']*?(--[a-zA-Z0-9_-]+)\s*:/g)) {
     if (match[1]) {
       found.add(match[1]);
     }
   }
-  for (const match of cleaned.matchAll(/\.setProperty\(\s*["'](--[a-zA-Z0-9_-]+)["']/g)) {
+  for (const match of cleanedSource.matchAll(/\.setProperty\(\s*["'](--[a-zA-Z0-9_-]+)["']/g)) {
     if (match[1]) {
       found.add(match[1]);
     }
   }
   // Tailwind arbitrary CSS property definitions in class lists (e.g. `[--cell-size:--spacing(8)]`)
-  for (const match of cleaned.matchAll(/\[(--[a-zA-Z0-9_-]+)\s*:/g)) {
+  for (const match of cleanedSource.matchAll(/\[(--[a-zA-Z0-9_-]+)\s*:/g)) {
     if (match[1]) {
       found.add(match[1]);
     }
   }
   // Font & theme helpers such as Next.js `localFont({ variable: "--font-calsans" })`
-  for (const match of cleaned.matchAll(/\bvariable\s*:\s*["'](--[a-zA-Z0-9_-]+)["']/g)) {
+  for (const match of cleanedSource.matchAll(/\bvariable\s*:\s*["'](--[a-zA-Z0-9_-]+)["']/g)) {
     if (match[1]) {
       found.add(match[1]);
     }
@@ -248,13 +258,12 @@ function extractInlineTokenAssignments(source: string): string[] {
 }
 
 function extractSourceTokenReferences(
-  source: string,
+  cleanedSource: string,
   relPath: string,
   lineStarts: readonly number[],
   ignores: InlineIgnoreMap,
 ): TokenReferenceRecord[] {
   const byToken = new Map<string, number[]>();
-  const cleaned = stripCommentsPreservingLines(source, true);
 
   const pushRef = (token: string, offset: number) => {
     const line = offsetToLine(lineStarts, offset);
@@ -266,12 +275,12 @@ function extractSourceTokenReferences(
     byToken.set(token, list);
   };
 
-  for (const match of cleaned.matchAll(/\bvar\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
+  for (const match of cleanedSource.matchAll(/\bvar\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
     if (match[1]) {
       pushRef(match[1], match.index ?? 0);
     }
   }
-  for (const match of cleaned.matchAll(TW_V4_VAR_SHORTHAND_REGEX)) {
+  for (const match of cleanedSource.matchAll(TW_V4_VAR_SHORTHAND_REGEX)) {
     if (match[1]) {
       pushRef(match[1], match.index ?? 0);
     }
@@ -698,9 +707,10 @@ function measurePerComponentUseState(
     inspectStatement(stmt, false);
   }
 
-  let bestCount = 0;
-  let bestFirstLine: number | undefined;
-  let bestIgnored = false;
+  let activeBestCount = 0;
+  let activeBestFirstLine: number | undefined;
+  let ignoredBestCount = 0;
+  let ignoredBestFirstLine: number | undefined;
 
   for (const comp of components) {
     const { count, firstLine } = countUseStatesInFunctionBody(comp.fn["body"], utf8LineStarts);
@@ -710,17 +720,31 @@ function measurePerComponentUseState(
     const isIgnored =
       isRuleIgnoredAtLine(ignores, comp.declLine, "kanon/state-soup") ||
       (firstLine !== undefined && isRuleIgnoredAtLine(ignores, firstLine, "kanon/state-soup"));
-    if (count > bestCount || (count === bestCount && bestIgnored && !isIgnored)) {
-      bestCount = count;
-      bestFirstLine = firstLine;
-      bestIgnored = isIgnored;
+    if (isIgnored) {
+      if (count > ignoredBestCount) {
+        ignoredBestCount = count;
+        ignoredBestFirstLine = firstLine;
+      }
+    } else if (count > activeBestCount) {
+      activeBestCount = count;
+      activeBestFirstLine = firstLine;
     }
   }
 
+  // Always prefer an un-ignored component over an ignored one so suppressing one component
+  // never silences another component in the same file.
+  if (activeBestCount > 0) {
+    return {
+      maxCount: activeBestCount,
+      ...(activeBestFirstLine !== undefined ? { firstLine: activeBestFirstLine } : {}),
+      ignored: false,
+    };
+  }
+
   return {
-    maxCount: bestCount,
-    ...(bestFirstLine !== undefined ? { firstLine: bestFirstLine } : {}),
-    ignored: bestIgnored,
+    maxCount: ignoredBestCount,
+    ...(ignoredBestFirstLine !== undefined ? { firstLine: ignoredBestFirstLine } : {}),
+    ignored: ignoredBestCount > 0,
   };
 }
 
@@ -959,6 +983,7 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
 
   if (isAstro) {
     const { frontmatter, template, templateOffset } = splitAstroFile(source);
+    let cleanedFrontmatter = source.slice(0, templateOffset);
     if (frontmatter.trim().length > 0) {
       const parsed = parseSync(`${absPath}.ts`, frontmatter);
       for (const imp of parsed.module.staticImports) {
@@ -976,6 +1001,12 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
         }
       }
       recordReExportedUiPrimitives(parsed, absPath, ctx, uiImports);
+      const fmOffset = source.indexOf(frontmatter);
+      const shiftedComments = parsed.comments.map((c) => ({
+        start: fmOffset + c.start,
+        end: fmOffset + c.end,
+      }));
+      cleanedFrontmatter = maskSpansPreservingLines(cleanedFrontmatter, shiftedComments);
     }
     const cleanedTemplate = stripHtmlCommentsPreservingLines(
       stripCommentsPreservingLines(template, false),
@@ -989,7 +1020,6 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
     classTokens.push(
       ...extractClassTokensFromMarkup(cleanedTemplate, templateOffset, lineStarts, ignores),
     );
-    const cleanedFrontmatter = stripCommentsPreservingLines(source.slice(0, templateOffset), true);
     cleanedForArb = `${cleanedFrontmatter}${cleanedTemplate}`;
   } else {
     const parsed = parseSync(absPath, source);
@@ -1057,7 +1087,8 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
       },
     });
     visitor.visit(parsed.program);
-    cleanedForArb = stripCommentsPreservingLines(source, true);
+    // Use oxc-parser's exact comment spans so JSX apostrophes and JS regex literals never break masking
+    cleanedForArb = maskSpansPreservingLines(source, parsed.comments);
   }
 
   const arbitraryValues: LocatedMatch[] = [];
@@ -1085,8 +1116,8 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
     },
     arbitraryValues,
     classTokens,
-    tokenReferences: extractSourceTokenReferences(source, relPath, lineStarts, ignores),
-    definedInlineTokens: extractInlineTokenAssignments(source),
+    tokenReferences: extractSourceTokenReferences(cleanedForArb, relPath, lineStarts, ignores),
+    definedInlineTokens: extractInlineTokenAssignments(cleanedForArb),
     ignoredGodView: isGodViewIgnoredInHeader(source, ignores),
     ignoredStateSoup,
   };

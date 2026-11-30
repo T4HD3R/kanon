@@ -69,8 +69,12 @@ function parsePnpmWorkspaceCatalogs(workspaceYamlPath: string): {
   const lines = content.split(/\r?\n/);
   let section: "none" | "catalog" | "catalogs" = "none";
   let currentNamed: string | undefined;
+  let namedCatalogIndent: number | undefined;
 
   for (const rawLine of lines) {
+    if (rawLine.trimStart().startsWith("#")) {
+      continue;
+    }
     const commentStripped = rawLine.replace(/\s+#.*$/, "");
     if (commentStripped.trim().length === 0) {
       continue;
@@ -83,12 +87,15 @@ function parsePnpmWorkspaceCatalogs(workspaceYamlPath: string): {
       if (trimmed === "catalog:") {
         section = "catalog";
         currentNamed = undefined;
+        namedCatalogIndent = undefined;
       } else if (trimmed === "catalogs:") {
         section = "catalogs";
         currentNamed = undefined;
+        namedCatalogIndent = undefined;
       } else {
         section = "none";
         currentNamed = undefined;
+        namedCatalogIndent = undefined;
       }
       continue;
     }
@@ -102,7 +109,11 @@ function parsePnpmWorkspaceCatalogs(workspaceYamlPath: string): {
     }
 
     if (section === "catalogs") {
-      if (indent === 2 && trimmed.endsWith(":")) {
+      if (
+        trimmed.endsWith(":") &&
+        (namedCatalogIndent === undefined || indent <= namedCatalogIndent)
+      ) {
+        namedCatalogIndent = indent;
         currentNamed = trimmed
           .slice(0, -1)
           .replace(/^["']|["']$/g, "")
@@ -110,7 +121,7 @@ function parsePnpmWorkspaceCatalogs(workspaceYamlPath: string): {
         namedCatalogs[currentNamed] ??= {};
         continue;
       }
-      if (currentNamed && indent >= 4) {
+      if (currentNamed && namedCatalogIndent !== undefined && indent > namedCatalogIndent) {
         const kv = /^["']?([^"':]+)["']?\s*:\s*["']?([^"']+)["']?$/.exec(trimmed);
         if (kv?.[1] && kv[2]) {
           const target = namedCatalogs[currentNamed] ?? {};

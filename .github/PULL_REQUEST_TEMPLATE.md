@@ -10,9 +10,9 @@
 
 ## Scope & Impact
 
-- [ ] `@kanon/core` (schemas / contracts)
-- [ ] `@kanon/scanner` (AST / CSS parsing / rules)
-- [ ] `kanon` CLI
+- [ ] `@kanon-ui/core` (schemas / contracts)
+- [ ] `@kanon-ui/scanner` (AST / CSS parsing / rules)
+- [ ] `kanon-ui` CLI
 - [ ] `skills/` or documentation
 - [ ] Tooling / CI
 

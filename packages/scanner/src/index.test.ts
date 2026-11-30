@@ -1174,4 +1174,46 @@ describe("@kanon-ui/scanner", () => {
     expect(undef).toContain("--text-accent-muted");
     expect(undef).toContain("--color-ghost-surface");
   });
+
+  it("handles JSX apostrophes, JS regex literals, Astro HTML comments, and descendant CSS selectors without clobbering root tokens", async () => {
+    const repo = createFixtureRepo({
+      "src/styles/global.css": [
+        ":root { --bg: #ffffff; }",
+        ".dark { --bg: #09090b; }",
+        "html .sidebar { --bg: #f4f4f5; }",
+        ".dark .sidebar { --bg: #18181b; }",
+      ].join("\n"),
+      "src/RegexAndApostrophe.tsx": [
+        "const urlRe = /https?:\\/\\//;",
+        "const slashStarRe = /a\\/*/;",
+        "export function Copy() {",
+        "  // legacy var(--comment-after-regex)",
+        "  return <p data-r={String(urlRe) + String(slashStarRe)}>Don't forget <span className='bg-(--real-missing)' /></p>;",
+        "}",
+        "// trailing var(--comment-after-apostrophe)",
+      ].join("\n"),
+      "src/Widget.astro": [
+        "---",
+        "// frontmatter var(--ignored-fm-var)",
+        "const link = 'https://example.com';",
+        "---",
+        "<!-- <div class='bg-(--ignored-html-comment)'></div> -->",
+        "<a href={link} class='bg-(--bg)'>ok</a>",
+      ].join("\n"),
+    });
+
+    const config = KanonConfigSchema.parse({});
+    const { inventory, diagnostics } = await scanRepository(repo, config);
+
+    // Descendant selectors `html .sidebar` / `.dark .sidebar` must NOT clobber `:root`/`.dark`
+    const bgTok = inventory.cssTokens.find((t) => t.name === "--bg");
+    expect(bgTok?.lightValue).toBe("#ffffff");
+    expect(bgTok?.darkValue).toBe("#09090b");
+
+    // Only `--real-missing` should be flagged; JSX apostrophes, regex literals, and Astro comments stay clean
+    const undef = diagnostics
+      .filter((d) => d.ruleId === "kanon/undefined-token")
+      .map((d) => d.fix?.target);
+    expect(undef).toEqual(["--real-missing"]);
+  });
 });

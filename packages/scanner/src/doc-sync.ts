@@ -222,7 +222,7 @@ function syncInlineRows(
 
     // rawParts[0] is before the leading pipe, so column `c` lives at `rawParts[c + 1]`
     const tokenPartIdx = currentCols.tokenCol + 1;
-    const lightPartIdx = currentCols.lightCol + 1;
+    const lightPartIdx = currentCols.lightCol !== undefined ? currentCols.lightCol + 1 : undefined;
     const darkPartIdx = currentCols.darkCol !== undefined ? currentCols.darkCol + 1 : undefined;
 
     const tokenCell = (rawParts[tokenPartIdx] ?? "").trim();
@@ -237,7 +237,7 @@ function syncInlineRows(
     const tokenNames = tokenMatches.map((m) => m[1]);
 
     let rowChanged = false;
-    if (lightPartIdx < rawParts.length) {
+    if (lightPartIdx !== undefined && lightPartIdx < rawParts.length) {
       const lightRes = syncCellValues(
         rawParts[lightPartIdx] ?? "",
         tokenNames,

@@ -3,7 +3,7 @@ import type { DocTokenRecord } from "@kanon-ui/core";
 
 export interface TableColumnMap {
   tokenCol: number;
-  lightCol: number;
+  lightCol?: number;
   darkCol?: number;
 }
 
@@ -72,10 +72,12 @@ export function detectTableColumnMap(headerCells: readonly string[]): TableColum
   }
 
   const resolvedToken = tokenCol === -1 ? 0 : tokenCol;
-  const resolvedLight = lightCol === -1 ? (resolvedToken === 0 ? 1 : resolvedToken + 1) : lightCol;
+  const fallbackLight = resolvedToken === 0 ? 1 : resolvedToken + 1;
+  const resolvedLight =
+    lightCol !== -1 ? lightCol : darkCol === fallbackLight ? undefined : fallbackLight;
   return {
     tokenCol: resolvedToken,
-    lightCol: resolvedLight,
+    ...(resolvedLight !== undefined ? { lightCol: resolvedLight } : {}),
     ...(darkCol !== undefined ? { darkCol } : {}),
   };
 }
@@ -153,7 +155,7 @@ export function scanDesignDoc(absPath: string, relPath: string): DocTokenRecord[
     }
 
     const tokenCell = cells[currentCols.tokenCol] ?? "";
-    const lightCell = cells[currentCols.lightCol] ?? "";
+    const lightCell = currentCols.lightCol !== undefined ? (cells[currentCols.lightCol] ?? "") : "";
     const darkCell = currentCols.darkCol !== undefined ? (cells[currentCols.darkCol] ?? "") : "";
 
     // Skip shorthand range rows like `--chart-1 .. --chart-5` where prose describes multiple series

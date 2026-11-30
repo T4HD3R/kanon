@@ -31,6 +31,31 @@ export function offsetToLine(lineStarts: readonly number[], offset: number): num
 }
 
 /**
+ * Masks exact `{ start, end }` UTF-16 spans (e.g. `oxc-parser` `parsed.comments`) with spaces
+ * while preserving every `\r`/`\n` newline so regex offsets map 1-to-1 to exact lines.
+ */
+export function maskSpansPreservingLines(
+  source: string,
+  spans: ReadonlyArray<{ start: number; end: number }>,
+): string {
+  if (spans.length === 0) {
+    return source;
+  }
+  const chars = [...source];
+  for (const span of spans) {
+    const start = Math.max(0, Math.min(source.length, span.start));
+    const end = Math.max(start, Math.min(source.length, span.end));
+    for (let i = start; i < end; i += 1) {
+      const ch = chars[i];
+      if (ch !== "\n" && ch !== "\r") {
+        chars[i] = " ";
+      }
+    }
+  }
+  return chars.join("");
+}
+
+/**
  * Replaces CSS/JS comments with spaces while preserving every `\r`/`\n` newline so offsets
  * map 1-to-1 to exact lines. String- and template-literal-aware so literals like `"https://..."`
  * or `["a/*", "*\/b"]` are never mutated, while trailing `//` comments are cleanly stripped.
@@ -57,7 +82,9 @@ export function stripCommentsPreservingLines(source: string, stripLineComments: 
         i += 2;
         continue;
       }
-      if (ch === quote || (!stripLineComments && (ch === "\n" || ch === "\r"))) {
+      // Single/double-quoted JS & CSS strings cannot span unescaped newlines;
+      // resetting on `\n`/`\r` also prevents apostrophes in markup from inverting quote state.
+      if (ch === quote || ch === "\n" || ch === "\r") {
         quote = undefined;
       }
       i += 1;

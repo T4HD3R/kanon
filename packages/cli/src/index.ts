@@ -303,6 +303,11 @@ export function createProgram(): Command {
         const configExisted = existsSync(configPath);
         const config = configExisted ? loadConfig(absCwd) : discovered.config;
         const cssAbsPath = path.resolve(absCwd, config.root, config.cssEntry);
+        const hasDeclaredOrExistingCss =
+          configExisted || discovered.cssDeclared || existsSync(cssAbsPath);
+        if (!configExisted && !hasDeclaredOrExistingCss) {
+          config.rules.missingCssEntry = "off";
+        }
         const tooling = detectProjectTooling(absCwd, cssAbsPath);
 
         mkdirSync(path.resolve(absCwd, KANON_PATHS.dir), { recursive: true });
@@ -311,7 +316,7 @@ export function createProgram(): Command {
         }
 
         const { inventory, diagnostics, contextMarkdown } = await scanRepository(absCwd, config, {
-          expectCssEntry: configExisted || discovered.cssDeclared || existsSync(cssAbsPath),
+          expectCssEntry: hasDeclaredOrExistingCss,
         });
         writeCacheFiles(absCwd, inventory, contextMarkdown);
 

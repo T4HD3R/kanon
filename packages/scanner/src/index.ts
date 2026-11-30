@@ -1,6 +1,7 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import process from "node:process";
 import {
   type ArbitraryValueRecord,
   AssetManifestSchema,
@@ -91,9 +92,32 @@ function hasDeclaredComponentsCss(rootDir: string): boolean {
   }
 }
 
-function validateAssetManifest(rootDir: string, workspaceRoot: string): BrokenAssetFinding[] {
-  const manifestPath = path.resolve(rootDir, KANON_PATHS.assets);
-  if (!existsSync(manifestPath)) {
+function isExistingFile(absPath: string): boolean {
+  try {
+    return statSync(absPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function normalizeFsPath(p: string): string {
+  const resolved = resolveRealPath(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function validateAssetManifest(
+  cwd: string,
+  rootDir: string,
+  workspaceRoot: string,
+): BrokenAssetFinding[] {
+  const cwdManifestPath = path.resolve(cwd, KANON_PATHS.assets);
+  const rootManifestPath = path.resolve(rootDir, KANON_PATHS.assets);
+  const manifestPath = isExistingFile(cwdManifestPath)
+    ? cwdManifestPath
+    : isExistingFile(rootManifestPath)
+      ? rootManifestPath
+      : undefined;
+  if (!manifestPath) {
     return [];
   }
 
@@ -131,7 +155,7 @@ function validateAssetManifest(rootDir: string, workspaceRoot: string): BrokenAs
       });
       continue;
     }
-    if (!existsSync(candidateAbs)) {
+    if (!isExistingFile(candidateAbs)) {
       broken.push({
         id: asset.id,
         path: asset.path,
@@ -231,10 +255,11 @@ export async function scanRepository(
     ignore: ignorePatterns,
   });
 
-  const uiDirPrefix = `${uiDirAbs}${path.sep}`;
+  const uiDirKey = normalizeFsPath(uiDirAbs);
+  const uiDirPrefix = `${uiDirKey}${path.sep}`;
   const sourcePaths = rawSourcePaths.filter((absPath) => {
-    const resolved = path.resolve(absPath);
-    return resolved !== uiDirAbs && !resolved.startsWith(uiDirPrefix);
+    const resolved = normalizeFsPath(absPath);
+    return resolved !== uiDirKey && !resolved.startsWith(uiDirPrefix);
   });
 
   const files = [];
@@ -317,7 +342,7 @@ export async function scanRepository(
     }))
     .toSorted((a, b) => b.count - a.count || a.value.localeCompare(b.value));
 
-  const brokenAssets = validateAssetManifest(rootDir, workspaceRoot);
+  const brokenAssets = validateAssetManifest(cwd, rootDir, workspaceRoot);
 
   const expectCssEntry =
     options?.expectCssEntry ??
@@ -328,9 +353,12 @@ export async function scanRepository(
 
   const durationMs = Math.round((performance.now() - start) * 10) / 10;
 
-  const effectiveCssEntry = cssResult.cssFiles.includes(config.cssEntry)
-    ? config.cssEntry
-    : (cssResult.cssFiles[0] ?? config.cssEntry);
+  const normalizedCssEntry = path
+    .relative(rootDir, path.resolve(rootDir, config.cssEntry))
+    .replace(/\\/g, "/");
+  const effectiveCssEntry = cssResult.cssFiles.includes(normalizedCssEntry)
+    ? normalizedCssEntry
+    : (cssResult.cssFiles[0] ?? normalizedCssEntry);
 
   const inventory: Inventory = {
     version: 1,

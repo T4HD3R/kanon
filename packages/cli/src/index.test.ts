@@ -306,4 +306,22 @@ describe("kanon cli", () => {
       ]),
     ).rejects.toThrow(/outside repository boundary/i);
   });
+
+  it("keeps init --yes and subsequent check consistent on repositories without a CSS entry", async () => {
+    const repo = createFixtureRepo({
+      "src/App.tsx": "export const App = () => <div>No Tailwind here</div>;\n",
+    });
+
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      logs.push(String(msg ?? ""));
+    });
+
+    await createProgram().parseAsync(["node", "kanon", "init", "--cwd", repo, "--yes", "--json"]);
+    logs.length = 0;
+    await createProgram().parseAsync(["node", "kanon", "check", "--cwd", repo, "--json"]);
+    const report = CheckReportSchema.parse(JSON.parse(logs.join("\n")));
+    expect(report.summary.errors).toBe(0);
+    expect(process.exitCode).toBeUndefined();
+  });
 });

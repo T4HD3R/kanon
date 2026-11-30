@@ -164,19 +164,57 @@ function extractAtThemeProps(cleanedCss: string, lineStarts: readonly number[]):
   return { declared, referenced };
 }
 
+function getFinalCompoundSelector(selectorPart: string): string {
+  // Split outside brackets/parentheses on combinators (` `, `>`, `+`, `~`) so descendant rules
+  // like `html .sidebar` or `.dark .card` inspect only `.sidebar` / `.card`, not `html` / `.dark`.
+  let bracketDepth = 0;
+  let parenDepth = 0;
+  let quote: '"' | "'" | undefined;
+  let lastSplit = 0;
+
+  for (let i = 0; i < selectorPart.length; i += 1) {
+    const ch = selectorPart[i] ?? "";
+    if (quote) {
+      if (ch === "\\" && i + 1 < selectorPart.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+    } else if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+    } else if (bracketDepth === 0 && parenDepth === 0 && /[\s>+~]/.test(ch)) {
+      lastSplit = i + 1;
+    }
+  }
+
+  return selectorPart.slice(lastSplit).trim();
+}
+
 function selectorTextMatchesRoot(selectorHeader: string): boolean {
   if (selectorHeader.trim().startsWith("@")) {
     return false;
   }
   return selectorHeader.split(",").some((part) => {
-    const trimmed = part.trim();
-    if (/:not\([^)]*(?::root|:host|html)[^)]*\)/.test(trimmed)) {
+    const finalCompound = getFinalCompoundSelector(part.trim());
+    if (!finalCompound || /:not\([^)]*(?::root|:host|html)[^)]*\)/.test(finalCompound)) {
       return false;
     }
     return (
-      /(?:^|[\s>+~]):(?:root|host)(?=$|[\s>+~.#[:])/.test(trimmed) ||
-      /^html(?=$|[\s>+~.#[:])/.test(trimmed) ||
-      /\[data-(?:theme|mode)=["']?light["']?\]/i.test(trimmed)
+      /(?:^|[.#[:]):(?:root|host)(?=$|[.#[:])/.test(finalCompound) ||
+      /^html(?=$|[.#[:])/.test(finalCompound) ||
+      /\[data-(?:theme|mode)=["']?light["']?\]/i.test(finalCompound)
     );
   });
 }
@@ -186,13 +224,13 @@ function selectorTextMatchesDark(selectorHeader: string): boolean {
     return false;
   }
   return selectorHeader.split(",").some((part) => {
-    const trimmed = part.trim();
-    if (/:not\([^)]*\.dark[^)]*\)/.test(trimmed)) {
+    const finalCompound = getFinalCompoundSelector(part.trim());
+    if (!finalCompound || /:not\([^)]*\.dark[^)]*\)/.test(finalCompound)) {
       return false;
     }
     return (
-      /(?:^|[\s>+~&])\.dark(?=$|[\s>+~.#[:])/.test(trimmed) ||
-      /\[data-(?:theme|mode)=["']?dark["']?\]/i.test(trimmed)
+      /(?:^|&|[a-zA-Z0-9_:*\]])\.dark(?=$|[.#[:])/.test(finalCompound) ||
+      /\[data-(?:theme|mode)=["']?dark["']?\]/i.test(finalCompound)
     );
   });
 }
@@ -385,6 +423,7 @@ interface SingleCssContribution {
   relPath: string;
   tokens: CssTokenRecord[];
   definedTokens: Set<string>;
+  themeReferenced: Set<string>;
   tokenReferences: TokenReferenceRecord[];
   customClasses: Map<string, CustomClassDeclaration>;
 }
@@ -495,6 +534,7 @@ function scanSingleCssFile(absPath: string, relPath: string): SingleCssContribut
     relPath,
     tokens: [...tokenMap.values()],
     definedTokens,
+    themeReferenced: themeInfo.referenced,
     tokenReferences: extractCssVarReferences(cleanedCss, relPath, lineStarts, ignores),
     customClasses,
   };
@@ -537,6 +577,7 @@ export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]):
   const cssFiles: string[] = [];
   const mergedTokens = new Map<string, CssTokenRecord>();
   const definedTokens = new Set<string>();
+  const allThemeReferenced = new Set<string>();
   const tokenReferences: TokenReferenceRecord[] = [];
   const customClasses = new Map<string, CustomClassDeclaration>();
 
@@ -547,6 +588,9 @@ export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]):
 
     for (const tok of contrib.definedTokens) {
       definedTokens.add(tok);
+    }
+    for (const refName of contrib.themeReferenced) {
+      allThemeReferenced.add(refName);
     }
     tokenReferences.push(...contrib.tokenReferences);
 
@@ -576,6 +620,14 @@ export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]):
       } else if (decl.ignoredShadowUi) {
         existing.ignoredShadowUi = true;
       }
+    }
+  }
+
+  // Mark tokens defined in imported stylesheets as themeMapped when referenced in an importer's `@theme`
+  for (const refName of allThemeReferenced) {
+    const existing = mergedTokens.get(refName);
+    if (existing) {
+      existing.themeMapped = true;
     }
   }
 

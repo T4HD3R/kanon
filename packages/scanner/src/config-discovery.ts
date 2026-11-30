@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
 import path from "node:path";
 import {
   ComponentsJsonSchema,
@@ -142,13 +143,22 @@ function packageJsonHasWorkspaces(pkgPath: string): boolean {
  */
 export function findWorkspaceRoot(startDir: string): string {
   const absStart = path.resolve(startDir);
+  const realStart = resolveRealPath(absStart);
+  const realTmp = resolveRealPath(os.tmpdir());
+  const insideTmp = realStart === realTmp || realStart.startsWith(`${realTmp}${path.sep}`);
+
   let cursor = absStart;
   let workspaceMarker: string | undefined;
 
   for (let depth = 0; depth < 25; depth += 1) {
+    if (insideTmp && resolveRealPath(cursor) === realTmp) {
+      break;
+    }
+
     if (
-      isExistingFile(path.join(cursor, "pnpm-workspace.yaml")) ||
-      packageJsonHasWorkspaces(path.join(cursor, "package.json"))
+      !workspaceMarker &&
+      (isExistingFile(path.join(cursor, "pnpm-workspace.yaml")) ||
+        packageJsonHasWorkspaces(path.join(cursor, "package.json")))
     ) {
       workspaceMarker = cursor;
     }
@@ -534,7 +544,11 @@ function resolveSubpathFromPackageExports(
     }
     const prefix = pattern.slice(0, starIdx);
     const suffix = pattern.slice(starIdx + 1);
-    if (!subpath.startsWith(prefix) || !subpath.endsWith(suffix)) {
+    if (
+      subpath.length < prefix.length + suffix.length ||
+      !subpath.startsWith(prefix) ||
+      !subpath.endsWith(suffix)
+    ) {
       continue;
     }
     const matched = subpath.slice(prefix.length, subpath.length - suffix.length);
