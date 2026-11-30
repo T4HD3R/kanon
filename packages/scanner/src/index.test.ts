@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CHECK_REPORT_SCHEMA_VERSION, CheckReportSchema, KanonConfigSchema } from "@kanon/core";
+import { CHECK_REPORT_SCHEMA_VERSION, CheckReportSchema, KanonConfigSchema } from "@kanon-ui/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   applyBaseline,
@@ -46,7 +46,7 @@ afterEach(() => {
   }
 });
 
-describe("@kanon/scanner", () => {
+describe("@kanon-ui/scanner", () => {
   it("reports zero errors on a clean repository using governed primitives and synced tokens", async () => {
     const repo = createFixtureRepo({
       "DESIGN.md": [
@@ -864,5 +864,314 @@ describe("@kanon/scanner", () => {
     if (buttonInspect.kind === "primitive") {
       expect(buttonInspect.relatedDiagnostics).toEqual([]);
     }
+  });
+
+  it("discovers monorepo workspace CSS, wildcard UI aliases, pnpm catalogs, root DESIGN.md sync, and normalized SARIF URIs", async () => {
+    const mono = createFixtureRepo({
+      "pnpm-workspace.yaml": [
+        "packages:",
+        "  - apps/*",
+        "  - packages/*",
+        "catalog:",
+        "  tailwindcss: 4.3.5",
+        "",
+      ].join("\n"),
+      "DESIGN.md": [
+        "| Category | Token | Light Value | Dark Value |",
+        "| --- | --- | --- | --- |",
+        "| Brand | `--primary` | `#000000` | `#222222` |",
+        "",
+        "```md",
+        "| Category | Token | Light Value | Dark Value |",
+        "| --- | --- | --- | --- |",
+        "| Example | `--fake-doc-example` | `#123456` | `#654321` |",
+        "```",
+      ].join("\n"),
+      "packages/ui/package.json": JSON.stringify({
+        name: "@repo/ui",
+        exports: { "./components/ui/*": "./src/components/ui/*" },
+      }),
+      "packages/ui/src/styles/globals.css": [
+        ":root { --primary: #ff5500; }",
+        ".dark { --primary: #ff8844; }",
+      ].join("\n"),
+      "packages/ui/src/components/ui/button.tsx": "export function Button() { return null; }\n",
+      "packages/ui/src/components/ui/badge.tsx": "export function Badge() { return null; }\n",
+      "apps/web/package.json": JSON.stringify({
+        name: "web",
+        dependencies: { "@repo/ui": "workspace:*", tailwindcss: "catalog:" },
+      }),
+      "apps/web/components.json": JSON.stringify({
+        tailwind: { css: "../../packages/ui/src/styles/globals.css" },
+      }),
+      "apps/web/tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          paths: { "@repo/ui/*": ["../../packages/ui/src/*"] },
+        },
+      }),
+      "apps/web/src/Page.tsx": [
+        "import { Button } from '@repo/ui/components/ui/button';",
+        "export function Page() { return <Button className='bg-(--primary)' />; }",
+      ].join("\n"),
+    });
+
+    const appDir = path.join(mono, "apps", "web");
+    const discovered = discoverProjectConfig(appDir);
+    expect(discovered.workspaceRoot).toBe(mono);
+    expect(discovered.config.cssEntry).toBe("../../packages/ui/src/styles/globals.css");
+    expect(discovered.config.uiDir).toBe("../../packages/ui/src/components/ui");
+    expect(discovered.config.uiImportAliases).toContain("@repo/ui/components/ui");
+    expect(discovered.config.designDoc).toBe("../../DESIGN.md");
+
+    const tooling = detectProjectTooling(appDir);
+    expect(tooling.hasTailwindV4).toBe(true);
+
+    const { inventory, diagnostics } = await scanRepository(appDir, discovered.config);
+    // Code-fence example `--fake-doc-example` must be ignored; only `--primary` drifted (both light and dark)
+    expect(inventory.docTokens).toHaveLength(1);
+    expect(inventory.docTokens[0]?.name).toBe("--primary");
+    expect(inventory.docTokens[0]?.darkValue).toBe("#222222");
+
+    const driftDiag = diagnostics.find((d) => d.ruleId === "kanon/token-drift");
+    expect(driftDiag?.items).toEqual(["--primary"]);
+
+    // Inspect emits the corrected wildcard alias import path
+    const btnInspect = inspectTarget(inventory, diagnostics, "button", discovered.config);
+    expect(btnInspect.kind).toBe("primitive");
+    if (btnInspect.kind === "primitive") {
+      expect(btnInspect.importPath).toBe("@repo/ui/components/ui/button");
+    }
+
+    // SARIF normalizes monorepo `../../` paths relative to workspace root
+    const sarif = renderSarifReport(
+      {
+        schemaVersion: CHECK_REPORT_SCHEMA_VERSION,
+        tool: { name: "kanon", version: "0.1.0" },
+        root: inventory.root,
+        durationMs: inventory.durationMs,
+        summary: {
+          files: inventory.files.length,
+          primitivesUsed: 1,
+          primitivesTotal: 2,
+          cssTokens: inventory.cssTokens.length,
+          errors: diagnostics.filter((d) => d.severity === "error").length,
+          warnings: diagnostics.filter((d) => d.severity === "warn").length,
+          advisories: 0,
+        },
+        diagnostics,
+      },
+      { repoRoot: mono },
+    );
+    const uris = sarif.runs[0]?.results.map(
+      (r) => r.locations[0]?.physicalLocation.artifactLocation.uri,
+    );
+    expect(uris).toContain("DESIGN.md");
+    expect(uris).toContain("packages/ui/src/components/ui/badge.tsx");
+    expect(uris?.every((u) => u && !u.startsWith(".."))).toBe(true);
+
+    // Syncing root DESIGN.md within workspaceRoot updates both Light and Dark values and leaves code fence untouched
+    const syncRes = syncDesignDoc(
+      path.resolve(appDir, discovered.config.designDoc),
+      inventory.cssTokens,
+      {
+        boundaryRoot: mono,
+      },
+    );
+    expect(syncRes.updated).toBe(true);
+    expect(syncRes.updatedCount).toBe(2);
+    const syncedText = readFileSync(path.join(mono, "DESIGN.md"), "utf8");
+    expect(syncedText).toContain("| Brand | `--primary` | `#ff5500` | `#ff8844` |");
+    expect(syncedText).toContain("| Example | `--fake-doc-example` | `#123456` | `#654321` |");
+  });
+
+  it("handles UTF-8 CJK/emoji AST offsets, trailing comments, pure @theme values, @media dark scopes, uiDir tokens, type-only imports, and per-component state-soup", async () => {
+    const repo = createFixtureRepo({
+      "src/styles/global.css": [
+        "@theme {",
+        "  --color-brand: oklch(0.65 0.2 250);",
+        "}",
+        "@theme static {",
+        "  --spacing-card: 1.5rem;",
+        "}",
+        ":root { --surface: #ffffff; }",
+        "@media (prefers-color-scheme: dark) {",
+        "  :root { --surface: #09090b; }",
+        "}",
+      ].join("\n"),
+      "src/components/ui/button.tsx": [
+        "export interface ButtonProps { label: string }",
+        "export function Button() {",
+        "  return <button className='bg-(--missing-in-primitive) p-(--spacing-card)' />;",
+        "}",
+      ].join("\n"),
+      "src/components/ui/badge.tsx": "export function Badge() { return null; }\n",
+      "src/hooks/useFilters.ts": [
+        "import { useState } from 'react';",
+        "export function useFilters() {",
+        "  const [a] = useState(1); const [b] = useState(2); const [c] = useState(3);",
+        "  const [d] = useState(4); const [e] = useState(5); const [f] = useState(6);",
+        "  return [a, b, c, d, e, f];",
+        "}",
+      ].join("\n"),
+      "src/MultiSmall.tsx": [
+        "import { useState } from 'react';",
+        "import type { ButtonProps } from '@/components/ui/button';",
+        "export function A(_p: ButtonProps) { const [x] = useState(1); return <div>{x}</div>; }",
+        "export function B() { const [x] = useState(1); return <div>{x}</div>; }",
+        "export function C() { const [x] = useState(1); return <div>{x}</div>; }",
+        "export function D() { const [x] = useState(1); return <div>{x}</div>; }",
+        "export function E() { const [x] = useState(1); return <div>{x}</div>; }",
+      ].join("\n"),
+      "src/App.tsx": [
+        "import { useState } from 'react';",
+        "const title = '欢迎使用 Kanon 🚀✨ 中文多字节测试';",
+        "const globPatterns = ['a/*', '*/b']; // legacy var(--dead-comment-token) text-[11px]",
+        "export function Dashboard() {",
+        "  const [s1] = useState(1); const [s2] = useState(2); const [s3] = useState(3);",
+        "  const [s4] = useState(4); const [s5] = useState(5);",
+        "  // kanon-ignore-next-line kanon/shadow-ui -- intentional native button in widget",
+        "  const ignored = <button type='button'>{title}</button>;",
+        "  const bad = <button type='button' className='p-(--spacing-card) text-(length:--missing-step)'>{globPatterns.length}</button>;",
+        "  document.documentElement.style.setProperty('--dyn-runtime', '12px');",
+        "  return <section style={{ gap: 'var(--dyn-runtime)' }}>{ignored}{bad}{s1}{s2}{s3}{s4}{s5}</section>;",
+        "}",
+      ].join("\n"),
+    });
+
+    const config = KanonConfigSchema.parse({});
+    const { inventory, diagnostics } = await scanRepository(repo, config);
+
+    // Pure @theme and @theme static preserve lightValue; @media dark populates darkValue without clobbering lightValue
+    const brandTok = inventory.cssTokens.find((t) => t.name === "--color-brand");
+    expect(brandTok?.lightValue).toBe("oklch(0.65 0.2 250)");
+    expect(brandTok?.themeMapped).toBe(true);
+    expect(inventory.cssTokens.find((t) => t.name === "--spacing-card")?.lightValue).toBe("1.5rem");
+    const surfaceTok = inventory.cssTokens.find((t) => t.name === "--surface");
+    expect(surfaceTok?.lightValue).toBe("#ffffff");
+    expect(surfaceTok?.darkValue).toBe("#09090b");
+
+    // `import type { ButtonProps }` must NOT count as runtime usage
+    expect(inventory.primitives.find((p) => p.name === "button")?.usageCount).toBe(0);
+
+    // Trailing comment `var(--dead-comment-token)` is stripped, while `--missing-step` and uiDir `--missing-in-primitive` are caught
+    const undefTokens = diagnostics
+      .filter((d) => d.ruleId === "kanon/undefined-token")
+      .map((d) => `${d.file}:${d.fix?.target}`);
+    expect(undefTokens).toContain("src/App.tsx:--missing-step");
+    expect(undefTokens).toContain("src/components/ui/button.tsx:--missing-in-primitive");
+    expect(undefTokens.some((x) => x.includes("--dead-comment-token"))).toBe(false);
+    expect(undefTokens.some((x) => x.includes("--dyn-runtime"))).toBe(false);
+
+    // UTF-8 CJK/emoji lines map accurately: line 8 button is ignored, line 9 button is flagged at line 9!
+    const rawButtonDiag = diagnostics.find(
+      (d) => d.ruleId === "kanon/shadow-ui" && d.file === "src/App.tsx",
+    );
+    expect(rawButtonDiag?.line).toBe(9);
+    expect(rawButtonDiag?.locations).toEqual([{ file: "src/App.tsx", line: 9 }]);
+
+    // Per-component state-soup: flags Dashboard in App.tsx, ignores useFilters.ts and MultiSmall.tsx
+    const soupFiles = diagnostics.filter((d) => d.ruleId === "kanon/state-soup").map((d) => d.file);
+    expect(soupFiles).toEqual(["src/App.tsx"]);
+  });
+
+  it("emits kanon/missing-css-entry for explicitly configured missing CSS, stays graceful on unconfigured non-Tailwind repos, and validates .kanon/assets.json", async () => {
+    const nonTailwindRepo = createFixtureRepo({
+      "src/App.tsx": "export const App = () => <div>Hello</div>;\n",
+    });
+    const nonTwScan = await scanRepository(nonTailwindRepo, KanonConfigSchema.parse({}));
+    expect(nonTwScan.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+
+    const brokenConfigRepo = createFixtureRepo({
+      ".kanon/config.json": JSON.stringify({ cssEntry: "src/styles/missing.css" }),
+      ".kanon/assets.json": JSON.stringify({
+        version: 1,
+        assets: [
+          {
+            id: "hero-ok",
+            preset: "editorial",
+            path: "public/hero.webp",
+            purpose: "Hero visual",
+            width: 1200,
+            height: 800,
+            format: "webp",
+            anchorHash: "abc123",
+            createdAt: "2026-11-30T00:00:00.000Z",
+          },
+          {
+            id: "hero-missing",
+            preset: "editorial",
+            path: "public/missing.webp",
+            purpose: "Missing asset",
+            width: 1200,
+            height: 800,
+            format: "webp",
+            anchorHash: "def456",
+            createdAt: "2026-11-30T00:00:00.000Z",
+          },
+        ],
+      }),
+      "public/hero.webp": "stub",
+      "src/App.tsx": "export const App = () => <div />;\n",
+    });
+
+    const brokenScan = await scanRepository(
+      brokenConfigRepo,
+      KanonConfigSchema.parse({ cssEntry: "src/styles/missing.css" }),
+    );
+    expect(brokenScan.diagnostics.some((d) => d.ruleId === "kanon/missing-css-entry")).toBe(true);
+    const brokenAssets = brokenScan.diagnostics.filter((d) => d.ruleId === "kanon/broken-asset");
+    expect(brokenAssets).toHaveLength(1);
+    expect(brokenAssets[0]?.message).toContain("hero-missing");
+  });
+
+  it("recognizes Tailwind arbitrary property defs, next/font variables, uninstalled workspace CSS @imports, and finite Tailwind v4/Base UI built-ins without masking typos", async () => {
+    const mono = createFixtureRepo({
+      "pnpm-workspace.yaml": "packages:\n  - apps/*\n  - packages/*\n",
+      "packages/ui/package.json": JSON.stringify({
+        name: "@repo/ui",
+        exports: { "./globals.css": "./src/styles/globals.css" },
+      }),
+      "packages/ui/src/styles/globals.css": ":root { --primary: #ff5500; }\n",
+      "apps/web/src/styles/globals.css": [
+        '@import "tailwindcss";',
+        '@import "@repo/ui/globals.css";',
+        ".hero { font-family: var(--font-calsans); color: var(--primary); }",
+      ].join("\n"),
+      "apps/web/src/layout.tsx": [
+        "const calSans = localFont({ src: './cal.woff2', variable: '--font-calsans' });",
+        "export const Layout = () => <div className={calSans.variable} />;",
+      ].join("\n"),
+      "apps/web/src/Calendar.tsx": [
+        "export const Calendar = () => (",
+        "  <div className='[--cell-size:2rem] w-(--cell-size) rounded-(--radius-2xl) text-(--text-sm) shadow-(--nested-dialogs)'>",
+        "    <span className='rounded-(--radius-card-huge) text-(--text-accent-muted) bg-(--color-ghost-surface)' />",
+        "  </div>",
+        ");",
+      ].join("\n"),
+    });
+
+    const appDir = path.join(mono, "apps", "web");
+    const discovered = discoverProjectConfig(appDir);
+    const { inventory, diagnostics } = await scanRepository(appDir, discovered.config);
+
+    // Workspace CSS `@import "@repo/ui/globals.css"` resolved without node_modules
+    expect(inventory.cssTokens.some((t) => t.name === "--primary")).toBe(true);
+
+    const undef = diagnostics
+      .filter((d) => d.ruleId === "kanon/undefined-token")
+      .map((d) => d.fix?.target);
+
+    // Valid inline defs & finite Tailwind v4/Base UI built-ins produce zero false positives
+    expect(undef).not.toContain("--primary");
+    expect(undef).not.toContain("--font-calsans");
+    expect(undef).not.toContain("--cell-size");
+    expect(undef).not.toContain("--radius-2xl");
+    expect(undef).not.toContain("--text-sm");
+    expect(undef).not.toContain("--nested-dialogs");
+
+    // Genuine AI-hallucinated semantic tokens are STILL caught as errors
+    expect(undef).toContain("--radius-card-huge");
+    expect(undef).toContain("--text-accent-muted");
+    expect(undef).toContain("--color-ghost-surface");
   });
 });

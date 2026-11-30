@@ -3,9 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
-import { CheckReportSchema, KANON_PATHS } from "@kanon/core";
+import { CheckReportSchema, KANON_PATHS } from "@kanon-ui/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CLI_VERSION, createProgram } from "./index.js";
+import { createProgram, getCliVersion } from "./index.js";
 
 const tempDirs: string[] = [];
 
@@ -36,11 +36,11 @@ describe("kanon cli", () => {
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
       version: string;
     };
-    expect(CLI_VERSION).toBe(pkg.version);
+    expect(getCliVersion()).toBe(pkg.version);
 
     const program = createProgram();
     expect(program.name()).toBe("kanon");
-    expect(program.version()).toBe(CLI_VERSION);
+    expect(program.version()).toBe(getCliVersion());
 
     const names = program.commands.map((cmd) => cmd.name());
     expect(names).toEqual(expect.arrayContaining(["init", "scan", "inspect", "sync", "check"]));
@@ -281,5 +281,29 @@ describe("kanon cli", () => {
         "--update-baseline",
       ]),
     ).rejects.toThrow(/cannot be combined/i);
+  });
+
+  it("writes --html to default cache path and rejects writing outside repository boundary", async () => {
+    const repo = createFixtureRepo({
+      "src/styles/global.css": ":root { --primary: #ff5500; }\n",
+      "src/App.tsx": "export const App = () => <main className='bg-(--primary)' />;\n",
+    });
+
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    await createProgram().parseAsync(["node", "kanon", "check", "--cwd", repo, "--html"]);
+    expect(existsSync(path.join(repo, KANON_PATHS.reportHtml))).toBe(true);
+
+    await expect(
+      createProgram().parseAsync([
+        "node",
+        "kanon",
+        "check",
+        "--cwd",
+        repo,
+        "--html",
+        "../outside-report.html",
+      ]),
+    ).rejects.toThrow(/outside repository boundary/i);
   });
 });

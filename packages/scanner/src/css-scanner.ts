@@ -1,8 +1,10 @@
 import { readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import process from "node:process";
-import type { CssTokenRecord, TokenReferenceRecord } from "@kanon/core";
+import type { CssTokenRecord, TokenReferenceRecord } from "@kanon-ui/core";
 import { type SelectorList, transform } from "lightningcss";
+import { findWorkspaceRoot, resolveWorkspacePackageCss } from "./config-discovery.js";
 import { type InlineIgnoreMap, isRuleIgnoredAtLine, parseInlineIgnores } from "./ignore.js";
 import { buildLineIndex, offsetToLine, stripCommentsPreservingLines } from "./line-index.js";
 
@@ -125,16 +127,16 @@ function extractCssVarReferences(
 }
 
 interface AtThemeInfo {
-  /** Custom properties explicitly declared inside `@theme`. */
-  declared: Map<string, number>;
+  /** Custom properties explicitly declared inside `@theme` (with value and 1-based line). */
+  declared: Map<string, { line: number; value: string }>;
   /** Custom properties referenced via `var(--x)` inside `@theme` (do NOT count as declarations). */
   referenced: Set<string>;
 }
 
 function extractAtThemeProps(cleanedCss: string, lineStarts: readonly number[]): AtThemeInfo {
-  const declared = new Map<string, number>();
+  const declared = new Map<string, { line: number; value: string }>();
   const referenced = new Set<string>();
-  const themeStartRegex = /@theme(?:\s+inline)?\s*\{/g;
+  const themeStartRegex = /@theme(?:\s+(?:inline|static|default|reference))*\s*\{/g;
   for (const match of cleanedCss.matchAll(themeStartRegex)) {
     const startIdx = (match.index ?? 0) + match[0].length;
     let depth = 1;
@@ -150,9 +152,7 @@ function extractAtThemeProps(cleanedCss: string, lineStarts: readonly number[]):
     }
     const body = cleanedCss.slice(startIdx, Math.max(startIdx, cursor - 1));
     for (const prop of extractCustomPropsWithLines(body, startIdx, lineStarts)) {
-      if (!declared.has(prop.name)) {
-        declared.set(prop.name, prop.line);
-      }
+      declared.set(prop.name, { line: prop.line, value: prop.value });
     }
     for (const varRef of body.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)/g)) {
       const refName = varRef[1];
@@ -170,10 +170,14 @@ function selectorTextMatchesRoot(selectorHeader: string): boolean {
   }
   return selectorHeader.split(",").some((part) => {
     const trimmed = part.trim();
-    if (/:not\([^)]*:root[^)]*\)/.test(trimmed)) {
+    if (/:not\([^)]*(?::root|:host|html)[^)]*\)/.test(trimmed)) {
       return false;
     }
-    return /(?:^|[\s>+~]):root(?=$|[\s>+~.#[:])/.test(trimmed);
+    return (
+      /(?:^|[\s>+~]):(?:root|host)(?=$|[\s>+~.#[:])/.test(trimmed) ||
+      /^html(?=$|[\s>+~.#[:])/.test(trimmed) ||
+      /\[data-(?:theme|mode)=["']?light["']?\]/i.test(trimmed)
+    );
   });
 }
 
@@ -186,24 +190,58 @@ function selectorTextMatchesDark(selectorHeader: string): boolean {
     if (/:not\([^)]*\.dark[^)]*\)/.test(trimmed)) {
       return false;
     }
-    return /(?:^|[\s>+~&])\.dark(?=$|[\s>+~.#[:])/.test(trimmed);
+    return (
+      /(?:^|[\s>+~&])\.dark(?=$|[\s>+~.#[:])/.test(trimmed) ||
+      /\[data-(?:theme|mode)=["']?dark["']?\]/i.test(trimmed)
+    );
+  });
+}
+
+function ancestorIsDarkMedia(header: string): boolean {
+  return /@media\b[^;]*prefers-color-scheme\s*:\s*dark/i.test(header);
+}
+
+function isDarkRootBlock(selector: string, ancestors: readonly string[]): boolean {
+  if (selectorTextMatchesDark(selector)) {
+    return true;
+  }
+  const hasDarkAncestor = ancestors.some(
+    (a) => ancestorIsDarkMedia(a) || selectorTextMatchesDark(a),
+  );
+  return hasDarkAncestor && selectorTextMatchesRoot(selector);
+}
+
+function isLightRootBlock(selector: string, ancestors: readonly string[]): boolean {
+  if (isDarkRootBlock(selector, ancestors)) {
+    return false;
+  }
+  if (!selectorTextMatchesRoot(selector)) {
+    return false;
+  }
+  // Only allow transparent at-rule wrappers (e.g. `@layer base`, `@supports`, light `@media`)
+  return ancestors.every((a) => {
+    const trimmed = a.trim();
+    return trimmed.length === 0 || (trimmed.startsWith("@") && !ancestorIsDarkMedia(trimmed));
   });
 }
 
 interface ScopedCssBlock {
   selector: string;
+  ancestors: string[];
   /** Direct declarations belonging only to this block (nested `{ ... }` sub-blocks stripped). */
   directSegments: Array<{ text: string; offset: number }>;
 }
 
 /**
- * Walks brace-balanced CSS blocks (string-aware) and collects each rule's selector
- * together with its direct declaration segments (excluding nested sub-rule bodies).
+ * Walks brace-balanced CSS blocks (string-aware) and collects each rule's selector,
+ * enclosing ancestor headers (e.g. `@media (prefers-color-scheme: dark)`), and direct
+ * declaration segments (excluding nested sub-rule bodies).
  */
 function parseScopedCssBlocks(cleanedCss: string): ScopedCssBlock[] {
   const blocks: ScopedCssBlock[] = [];
   const stack: Array<{
     selector: string;
+    ancestors: string[];
     directSegments: Array<{ text: string; offset: number }>;
     segStart: number;
   }> = [];
@@ -240,7 +278,8 @@ function parseScopedCssBlocks(cleanedCss: string): ScopedCssBlock[] {
         });
       }
       const selector = cleanedCss.slice(headerStart, i).trim();
-      stack.push({ selector, directSegments: [], segStart: i + 1 });
+      const ancestors = stack.map((frame) => frame.selector);
+      stack.push({ selector, ancestors, directSegments: [], segStart: i + 1 });
       headerStart = i + 1;
       continue;
     }
@@ -254,7 +293,11 @@ function parseScopedCssBlocks(cleanedCss: string): ScopedCssBlock[] {
             offset: frame.segStart,
           });
         }
-        blocks.push({ selector: frame.selector, directSegments: frame.directSegments });
+        blocks.push({
+          selector: frame.selector,
+          ancestors: frame.ancestors,
+          directSegments: frame.directSegments,
+        });
       }
       const parent = stack[stack.length - 1];
       if (parent) {
@@ -272,33 +315,66 @@ function parseScopedCssBlocks(cleanedCss: string): ScopedCssBlock[] {
   return blocks;
 }
 
-function extractLocalCssImports(cleanedCss: string, currentAbsPath: string): string[] {
+function extractLocalCssImports(
+  cleanedCss: string,
+  currentAbsPath: string,
+  workspaceRoot: string,
+): string[] {
   const imports: string[] = [];
   const dir = path.dirname(currentAbsPath);
+  const req = createRequire(currentAbsPath);
   const importRegex = /@import\s+(?:url\(\s*)?(?:"([^"]+)"|'([^']+)')\s*\)?[^;]*;/g;
 
   for (const match of cleanedCss.matchAll(importRegex)) {
     const specifier = (match[1] ?? match[2] ?? "").trim();
-    // Reject remote URLs, data URIs, and absolute filesystem paths
+    // Reject remote URLs, data URIs, absolute filesystem paths, and Tailwind's own core virtual entry
     if (
       !specifier ||
       /^(?:https?:|data:|\/\/)/.test(specifier) ||
       specifier.startsWith("/") ||
       path.isAbsolute(specifier) ||
-      /^[a-zA-Z]:/.test(specifier)
+      /^[a-zA-Z]:/.test(specifier) ||
+      specifier === "tailwindcss" ||
+      specifier.startsWith("tailwindcss/")
     ) {
       continue;
     }
 
-    const candidates = specifier.toLowerCase().endsWith(".css")
+    const localCandidates = specifier.toLowerCase().endsWith(".css")
       ? [path.resolve(dir, specifier)]
       : [path.resolve(dir, `${specifier}.css`)];
 
-    const resolved = candidates.find(
+    const resolvedLocal = localCandidates.find(
       (cand) => cand.toLowerCase().endsWith(".css") && isExistingFile(cand),
     );
-    if (resolved) {
-      imports.push(resolved);
+    if (resolvedLocal) {
+      imports.push(resolvedLocal);
+      continue;
+    }
+
+    // Bare package CSS imports (e.g. `@acme/tokens/index.css`, `@radix-ui/colors/slate.css`)
+    if (!specifier.startsWith(".")) {
+      const pkgCandidates = specifier.toLowerCase().endsWith(".css")
+        ? [specifier]
+        : [specifier, `${specifier}.css`];
+      let resolvedPkg: string | undefined;
+      for (const spec of pkgCandidates) {
+        try {
+          const candidate = req.resolve(spec);
+          if (candidate.toLowerCase().endsWith(".css") && isExistingFile(candidate)) {
+            resolvedPkg = candidate;
+            break;
+          }
+        } catch {
+          // Ignore uninstalled or virtual CSS packages
+        }
+      }
+      if (!resolvedPkg) {
+        resolvedPkg = resolveWorkspacePackageCss(specifier, workspaceRoot);
+      }
+      if (resolvedPkg) {
+        imports.push(resolvedPkg);
+      }
     }
   }
 
@@ -367,11 +443,11 @@ function scanSingleCssFile(absPath: string, relPath: string): SingleCssContribut
     },
   });
 
-  // Extract raw CSS custom property values from brace-balanced :root and .dark blocks
-  // (avoids LightningCSS serializing oklch/color ASTs into JSON objects and handles nested rules + cascade order)
+  // Extract raw CSS custom property values from brace-balanced :root and dark-theme blocks
+  // (avoids LightningCSS serializing oklch/color ASTs into JSON objects and tracks @media ancestors)
   for (const block of parseScopedCssBlocks(cleanedCss)) {
-    const isRoot = selectorTextMatchesRoot(block.selector);
-    const isDark = selectorTextMatchesDark(block.selector);
+    const isDark = isDarkRootBlock(block.selector, block.ancestors);
+    const isRoot = !isDark && isLightRootBlock(block.selector, block.ancestors);
     for (const seg of block.directSegments) {
       for (const prop of extractCustomPropsWithLines(seg.text, seg.offset, lineStarts)) {
         definedTokens.add(prop.name);
@@ -394,11 +470,17 @@ function scanSingleCssFile(absPath: string, relPath: string): SingleCssContribut
     }
   }
 
-  // Only explicitly declared `@theme` properties enter `tokenMap`; `var(--typo)` references do not create ghost tokens
-  for (const [name, line] of themeInfo.declared) {
+  // Explicitly declared `@theme` properties enter `tokenMap`; preserve concrete `@theme` values
+  // (while keeping `var(--x)` aliases without duplicating `:root` values into `DESIGN.md` tables)
+  for (const [name, meta] of themeInfo.declared) {
     definedTokens.add(name);
-    const tok = ensureToken(name, line);
+    const tok = ensureToken(name, meta.line);
     tok.themeMapped = true;
+    if (!tok.lightValue && !/^var\(/i.test(meta.value)) {
+      tok.file = relPath;
+      tok.line = meta.line;
+      tok.lightValue = meta.value;
+    }
   }
   for (const refName of themeInfo.referenced) {
     const existing = tokenMap.get(refName);
@@ -419,10 +501,11 @@ function scanSingleCssFile(absPath: string, relPath: string): SingleCssContribut
 }
 
 /**
- * Recursively scans one or more CSS entry files and all locally `@import`ed stylesheets
+ * Recursively scans one or more CSS entry files and all locally/package `@import`ed stylesheets
  * using LightningCSS (Rust NAPI), preserving CSS cascade order and exact `file:line` sites.
  */
 export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]): CssScanResult {
+  const workspaceRoot = findWorkspaceRoot(rootDir);
   const visited = new Set<string>();
   const orderedFiles: string[] = [];
 
@@ -437,7 +520,7 @@ export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]):
     const raw = readFileSync(canonical, "utf8");
     const cleaned = stripCommentsPreservingLines(raw, false);
     // Visit imported sheets first to approximate CSS cascade order
-    for (const importedAbs of extractLocalCssImports(cleaned, canonical)) {
+    for (const importedAbs of extractLocalCssImports(cleaned, canonical, workspaceRoot)) {
       visit(importedAbs);
     }
     orderedFiles.push(canonical);

@@ -1,4 +1,10 @@
-import type { Diagnostic, Inventory, KanonConfig, SourceLocation } from "@kanon/core";
+import {
+  type Diagnostic,
+  type Inventory,
+  KANON_PATHS,
+  type KanonConfig,
+  type SourceLocation,
+} from "@kanon-ui/core";
 
 const SHADOW_PRIMITIVE_PATTERNS: ReadonlyArray<{ primitive: string; pattern: RegExp }> = [
   { primitive: "card", pattern: /(?:^|-)(?:panel|card)(?:-|$)/ },
@@ -8,6 +14,9 @@ const SHADOW_PRIMITIVE_PATTERNS: ReadonlyArray<{ primitive: string; pattern: Reg
   { primitive: "tabs", pattern: /(?:^|-)tabs?(?:-|$)/ },
 ];
 
+// Headless UI / Radix / Base UI / Floating UI / Vaul / cmdk runtime CSS variable prefixes.
+// Deliberately excludes semantic design-token prefixes (`--color-`, `--text-`, `--radius-`,
+// `--font-`, `--shadow-`) so hallucinated tokens like `--text-accent-muted` are always caught.
 const BUILTIN_EXTERNAL_TOKEN_PREFIXES = [
   "--tw-",
   "--radix-",
@@ -26,15 +35,156 @@ const BUILTIN_EXTERNAL_TOKEN_PREFIXES = [
   "--select-",
   "--scroll-area-",
   "--number-flow-",
+  "--popup-",
+  "--positioner-",
+  "--preview-card-",
+  "--combobox-",
+  "--autocomplete-",
+  "--menubar-",
+  "--context-menu-",
+  "--meter-",
+  "--progress-",
+  "--slider-",
+  "--switch-",
+  "--tabs-",
+  "--tab-",
+  "--active-tab-",
+  "--vaul-",
+  "--cmdk-",
+];
+
+// Exact finite set of Tailwind CSS v4 default `@theme` tokens (from `tailwindcss/theme.css`)
+// plus verified Base UI / headless runtime custom properties.
+const BUILTIN_TAILWIND_TEXT_SIZES = [
+  "xs",
+  "sm",
+  "base",
+  "lg",
+  "xl",
+  "2xl",
+  "3xl",
+  "4xl",
+  "5xl",
+  "6xl",
+  "7xl",
+  "8xl",
+  "9xl",
 ];
 
 const BUILTIN_EXTERNAL_TOKENS = new Set([
   "--color-black",
   "--color-white",
   "--spacing",
+  // Tailwind v4 default font families & feature settings
+  "--font-sans",
+  "--font-serif",
+  "--font-mono",
   "--default-font-family",
   "--default-mono-font-family",
+  "--default-font-feature-settings",
+  "--default-font-variation-settings",
+  "--default-mono-font-feature-settings",
+  "--default-mono-font-variation-settings",
+  // Tailwind v4 default text size & line-height scale
+  ...BUILTIN_TAILWIND_TEXT_SIZES.flatMap((sz) => [`--text-${sz}`, `--text-${sz}--line-height`]),
+  // Tailwind v4 default font weights
+  "--font-weight-thin",
+  "--font-weight-extralight",
+  "--font-weight-light",
+  "--font-weight-normal",
+  "--font-weight-medium",
+  "--font-weight-semibold",
+  "--font-weight-bold",
+  "--font-weight-extrabold",
+  "--font-weight-black",
+  // Tailwind v4 default tracking & leading
+  "--tracking-tighter",
+  "--tracking-tight",
+  "--tracking-normal",
+  "--tracking-wide",
+  "--tracking-wider",
+  "--tracking-widest",
+  "--leading-tight",
+  "--leading-snug",
+  "--leading-normal",
+  "--leading-relaxed",
+  "--leading-loose",
+  // Tailwind v4 default radii
+  "--radius-xs",
+  "--radius-sm",
+  "--radius-md",
+  "--radius-lg",
+  "--radius-xl",
+  "--radius-2xl",
+  "--radius-3xl",
+  "--radius-4xl",
+  // Tailwind v4 default shadows & blur
+  "--shadow-2xs",
+  "--shadow-xs",
+  "--shadow-sm",
+  "--shadow-md",
+  "--shadow-lg",
+  "--shadow-xl",
+  "--shadow-2xl",
+  "--inset-shadow-2xs",
+  "--inset-shadow-xs",
+  "--inset-shadow-sm",
+  "--drop-shadow-xs",
+  "--drop-shadow-sm",
+  "--drop-shadow-md",
+  "--drop-shadow-lg",
+  "--drop-shadow-xl",
+  "--drop-shadow-2xl",
+  "--blur-xs",
+  "--blur-sm",
+  "--blur-md",
+  "--blur-lg",
+  "--blur-xl",
+  "--blur-2xl",
+  "--blur-3xl",
+  // Tailwind v4 default easing, animation, aspect, breakpoints, containers, perspective
+  "--ease-in",
+  "--ease-out",
+  "--ease-in-out",
+  "--ease-initial",
+  "--animate-spin",
+  "--animate-ping",
+  "--animate-pulse",
+  "--animate-bounce",
+  "--aspect-video",
+  "--breakpoint-sm",
+  "--breakpoint-md",
+  "--breakpoint-lg",
+  "--breakpoint-xl",
+  "--breakpoint-2xl",
+  "--container-3xs",
+  "--container-2xs",
+  "--container-xs",
+  "--container-sm",
+  "--container-md",
+  "--container-lg",
+  "--container-xl",
+  "--container-2xl",
+  "--container-3xl",
+  "--container-4xl",
+  "--container-5xl",
+  "--container-6xl",
+  "--container-7xl",
+  "--perspective-dramatic",
+  "--perspective-near",
+  "--perspective-normal",
+  "--perspective-midrange",
+  "--perspective-distant",
+  // Base UI runtime CSS variables
+  "--nested-dialogs",
+  "--nested-drawers",
+  "--backdrop-opacity",
+  "--footer-height",
+  "--header-height",
 ]);
+
+const BUILTIN_TAILWIND_DEFAULT_PALETTE_REGEX =
+  /^--color-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-(?:50|100|200|300|400|500|600|700|800|900|950)$/;
 
 function toPascalComponentName(primitiveName: string): string {
   return primitiveName
@@ -56,7 +206,7 @@ export function matchShadowPrimitive(
 }
 
 function isKnownExternalToken(token: string, userAllowlist: readonly string[]): boolean {
-  if (BUILTIN_EXTERNAL_TOKENS.has(token)) {
+  if (BUILTIN_EXTERNAL_TOKENS.has(token) || BUILTIN_TAILWIND_DEFAULT_PALETTE_REGEX.test(token)) {
     return true;
   }
   if (BUILTIN_EXTERNAL_TOKEN_PREFIXES.some((prefix) => token.startsWith(prefix))) {
@@ -74,6 +224,12 @@ function isKnownExternalToken(token: string, userAllowlist: readonly string[]): 
   return false;
 }
 
+export interface BrokenAssetFinding {
+  id: string;
+  path: string;
+  reason: string;
+}
+
 export interface EvaluateOptions {
   /** Superset of tokens declared in CSS and inline assignments across the repository. */
   definedTokens: ReadonlySet<string>;
@@ -81,10 +237,14 @@ export interface EvaluateOptions {
   managedDocBlockRange?: { startLine: number; endLine: number };
   /** Custom CSS classes explicitly suppressed via inline `kanon-ignore kanon/shadow-ui`. */
   ignoredShadowClasses?: ReadonlySet<string>;
-  /** Files explicitly suppressed for `kanon/god-view` at line 1. */
+  /** Files explicitly suppressed for `kanon/god-view` in header comments. */
   ignoredGodViewFiles?: ReadonlySet<string>;
-  /** Files explicitly suppressed for `kanon/state-soup` at first useState line. */
+  /** Files explicitly suppressed for `kanon/state-soup` at component declaration or first useState. */
   ignoredStateSoupFiles?: ReadonlySet<string>;
+  /** True when `.kanon/config.json`, `components.json`, or explicit config expects `cssEntry` to exist. */
+  expectCssEntry?: boolean;
+  /** Missing or out-of-boundary asset entries detected from `.kanon/assets.json`. */
+  brokenAssets?: readonly BrokenAssetFinding[];
 }
 
 /**
@@ -105,6 +265,44 @@ export function evaluateRules(
   const installed = new Set(inventory.primitives.map((p) => p.name));
   const definedTokens = options?.definedTokens ?? new Set(inventory.cssTokens.map((t) => t.name));
 
+  // 0a. [error] Configured CSS token entry missing on disk (prevents silent false-green undefined-token skip)
+  if (config.rules.missingCssEntry !== "off" && options?.expectCssEntry && !inventory.cssEntry) {
+    diagnostics.push({
+      ruleId: "kanon/missing-css-entry",
+      severity: config.rules.missingCssEntry,
+      file: config.cssEntry,
+      line: 1,
+      fingerprint: `kanon/missing-css-entry::${config.cssEntry}`,
+      message: `Configured CSS entry "${config.cssEntry}" was not found on disk; token verification cannot run.`,
+      fix: {
+        kind: "refactor",
+        target: config.cssEntry,
+        summary: `Update "cssEntry" in ${KANON_PATHS.config} (or tailwind.css in components.json) to point to your real Tailwind CSS entry file.`,
+      },
+      suggestion: `Fix "cssEntry" in ${KANON_PATHS.config} so Kanon can verify CSS custom properties.`,
+    });
+  }
+
+  // 0b. [error] Broken asset manifest entries in `.kanon/assets.json`
+  if (config.rules.brokenAsset !== "off" && options?.brokenAssets) {
+    for (const asset of options.brokenAssets) {
+      diagnostics.push({
+        ruleId: "kanon/broken-asset",
+        severity: config.rules.brokenAsset,
+        file: KANON_PATHS.assets,
+        line: 1,
+        fingerprint: `kanon/broken-asset::${asset.id}::${asset.path}`,
+        message: `Asset "${asset.id}" (${asset.path}) in ${KANON_PATHS.assets} is invalid: ${asset.reason}.`,
+        fix: {
+          kind: "refactor",
+          target: asset.path,
+          summary: `Restore "${asset.path}" or remove stale entry "${asset.id}" from ${KANON_PATHS.assets}.`,
+        },
+        suggestion: `Ensure "${asset.path}" exists inside the repository or update ${KANON_PATHS.assets}.`,
+      });
+    }
+  }
+
   // 1. [error] Doc-to-code token drift — merged into ONE actionable diagnostic per design doc
   if (config.rules.tokenDrift !== "off" && inventory.docTokens.length > 0) {
     const cssTokenByName = new Map(inventory.cssTokens.map((t) => [t.name, t]));
@@ -121,16 +319,22 @@ export function evaluateRules(
           name: docToken.name,
           location: { file: docToken.file, line: docToken.line },
         });
-      } else if (
-        docToken.lightValue &&
-        cssToken.lightValue &&
-        docToken.lightValue !== cssToken.lightValue
-      ) {
-        driftedNames.push(docToken.name);
-        driftEntries.push({
-          name: docToken.name,
-          location: { file: docToken.file, line: docToken.line },
-        });
+      } else {
+        const lightDrifted =
+          Boolean(docToken.lightValue) &&
+          Boolean(cssToken.lightValue) &&
+          docToken.lightValue !== cssToken.lightValue;
+        const darkDrifted =
+          Boolean(docToken.darkValue) &&
+          Boolean(cssToken.darkValue) &&
+          docToken.darkValue !== cssToken.darkValue;
+        if (lightDrifted || darkDrifted) {
+          driftedNames.push(docToken.name);
+          driftEntries.push({
+            name: docToken.name,
+            location: { file: docToken.file, line: docToken.line },
+          });
+        }
       }
     }
 
@@ -349,7 +553,7 @@ export function evaluateRules(
     }
   }
 
-  // 7. [advisory] State soup (scattered useState hooks without explicit state modeling)
+  // 7. [advisory] State soup (scattered useState hooks inside a single React component)
   if (config.rules.stateSoup !== "off") {
     for (const file of inventory.files) {
       if (

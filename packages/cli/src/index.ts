@@ -10,15 +10,17 @@ import {
   KANON_PATHS,
   type KanonConfig,
   KanonConfigSchema,
-} from "@kanon/core";
+} from "@kanon-ui/core";
 import {
   applyBaseline,
+  assertWithinBoundary,
   type BaselineDiff,
   type ChangedFilesResult,
   createBaseline,
   detectProjectTooling,
   discoverProjectConfig,
   filterDiagnosticsByChangedFiles,
+  findWorkspaceRoot,
   getChangedFiles,
   type InspectResult,
   inspectTarget,
@@ -27,20 +29,28 @@ import {
   scanRepository,
   syncAgentsDoc,
   syncDesignDoc,
-} from "@kanon/scanner";
+} from "@kanon-ui/scanner";
 import { Command } from "commander";
 import pc from "picocolors";
 
-function readPackageVersion(): string {
+let cachedCliVersion: string | undefined;
+
+/**
+ * Lazily reads the CLI version from package.json so importing the library does not perform
+ * eager filesystem I/O at module evaluation time.
+ */
+export function getCliVersion(): string {
+  if (cachedCliVersion !== undefined) {
+    return cachedCliVersion;
+  }
   const pkgUrl = new URL("../package.json", import.meta.url);
   const parsed = JSON.parse(readFileSync(pkgUrl, "utf8")) as { version?: unknown };
   if (typeof parsed.version !== "string" || parsed.version.length === 0) {
     throw new Error(`Invalid or missing version field in ${pkgUrl.pathname}`);
   }
-  return parsed.version;
+  cachedCliVersion = parsed.version;
+  return cachedCliVersion;
 }
-
-export const CLI_VERSION = readPackageVersion();
 
 /**
  * Rewrites `kanon inspect --<css-token> [options]` so CSS custom properties starting with `--`
@@ -254,12 +264,13 @@ function formatInspectResult(result: InspectResult): void {
 }
 
 export function createProgram(): Command {
+  const version = getCliVersion();
   const program = new Command();
 
   program
     .name("kanon")
     .description("Keep AI coding agents faithful to your existing design system.")
-    .version(CLI_VERSION);
+    .version(version);
 
   program
     .command("init")
@@ -284,20 +295,24 @@ export function createProgram(): Command {
         json: boolean;
       }) => {
         const absCwd = path.resolve(options.cwd);
+        const workspaceRoot = findWorkspaceRoot(absCwd);
         const configPath = path.resolve(absCwd, KANON_PATHS.config);
         const baselinePath = path.resolve(absCwd, KANON_PATHS.baseline);
 
         const discovered = discoverProjectConfig(absCwd);
-        const tooling = detectProjectTooling(absCwd);
         const configExisted = existsSync(configPath);
         const config = configExisted ? loadConfig(absCwd) : discovered.config;
+        const cssAbsPath = path.resolve(absCwd, config.root, config.cssEntry);
+        const tooling = detectProjectTooling(absCwd, cssAbsPath);
 
         mkdirSync(path.resolve(absCwd, KANON_PATHS.dir), { recursive: true });
         if (!configExisted) {
           writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
         }
 
-        const { inventory, diagnostics, contextMarkdown } = await scanRepository(absCwd, config);
+        const { inventory, diagnostics, contextMarkdown } = await scanRepository(absCwd, config, {
+          expectCssEntry: configExisted || discovered.cssDeclared || existsSync(cssAbsPath),
+        });
         writeCacheFiles(absCwd, inventory, contextMarkdown);
 
         const shouldWriteBaseline =
@@ -311,7 +326,7 @@ export function createProgram(): Command {
         }
 
         const agentsResult = options.agents
-          ? syncAgentsDoc(path.resolve(absCwd, "AGENTS.md"), { boundaryRoot: absCwd })
+          ? syncAgentsDoc(path.resolve(absCwd, "AGENTS.md"), { boundaryRoot: workspaceRoot })
           : undefined;
 
         const usedPrims = inventory.primitives.filter((p) => p.usageCount > 0).length;
@@ -483,13 +498,14 @@ export function createProgram(): Command {
     .option("--json", "Output sync result JSON", false)
     .action(async (options: { cwd: string; initBlock: boolean; json: boolean }) => {
       const absCwd = path.resolve(options.cwd);
+      const workspaceRoot = findWorkspaceRoot(absCwd);
       const config = loadConfig(absCwd);
       const firstScan = await scanRepository(absCwd, config);
 
       const docAbsPath = path.resolve(absCwd, config.root, config.designDoc);
       const docSync = syncDesignDoc(docAbsPath, firstScan.inventory.cssTokens, {
         initBlock: options.initBlock,
-        boundaryRoot: absCwd,
+        boundaryRoot: workspaceRoot,
       });
 
       const finalScan = docSync.updated ? await scanRepository(absCwd, config) : firstScan;
@@ -543,7 +559,10 @@ export function createProgram(): Command {
     )
     .option("--update-baseline", "Freeze current findings into .kanon/baseline.json", false)
     .option("--no-baseline", "Ignore .kanon/baseline.json and report all findings")
-    .option("--html <path>", "Write a self-contained HTML report to the given path")
+    .option(
+      "--html [path]",
+      "Write a self-contained HTML report (defaults to .kanon/.cache/report.html)",
+    )
     .option("--json", "Output versioned machine-readable JSON (schemaVersion: 1)", false)
     .option("--sarif", "Output standard SARIF 2.1.0 JSON", false)
     .action(
@@ -552,7 +571,7 @@ export function createProgram(): Command {
         changed?: boolean | string;
         updateBaseline: boolean;
         baseline: boolean;
-        html?: string;
+        html?: boolean | string;
         json: boolean;
         sarif: boolean;
       }) => {
@@ -563,6 +582,7 @@ export function createProgram(): Command {
         }
 
         const absCwd = path.resolve(options.cwd);
+        const workspaceRoot = findWorkspaceRoot(absCwd);
         const config = loadConfig(absCwd);
         const { inventory, diagnostics } = await scanRepository(absCwd, config);
 
@@ -598,15 +618,20 @@ export function createProgram(): Command {
           );
         }
 
-        if (options.html) {
-          const htmlOut = path.resolve(options.html);
-          mkdirSync(path.dirname(htmlOut), { recursive: true });
+        let htmlOutPath: string | undefined;
+        if (options.html !== undefined && options.html !== false) {
+          htmlOutPath =
+            typeof options.html === "string"
+              ? path.resolve(absCwd, options.html)
+              : path.resolve(absCwd, KANON_PATHS.reportHtml);
+          assertWithinBoundary(workspaceRoot, htmlOutPath, "HTML report");
+          mkdirSync(path.dirname(htmlOutPath), { recursive: true });
           const html = renderHtmlReport({
             inventory,
             diagnostics: changedInfo ? activeDiagnostics : diagnostics,
             ...(baselineDiff && !changedInfo ? { baselineDiff } : {}),
           });
-          writeFileSync(htmlOut, html, "utf8");
+          writeFileSync(htmlOutPath, html, "utf8");
         }
 
         const errCount = activeDiagnostics.filter((d) => d.severity === "error").length;
@@ -618,7 +643,7 @@ export function createProgram(): Command {
           schemaVersion: CHECK_REPORT_SCHEMA_VERSION,
           tool: {
             name: "kanon",
-            version: CLI_VERSION,
+            version,
           },
           root: inventory.root,
           durationMs: inventory.durationMs,
@@ -641,7 +666,9 @@ export function createProgram(): Command {
         };
 
         if (options.sarif) {
-          console.log(JSON.stringify(renderSarifReport(report), null, 2));
+          console.log(
+            JSON.stringify(renderSarifReport(report, { repoRoot: workspaceRoot }), null, 2),
+          );
         } else if (options.json) {
           console.log(JSON.stringify(report, null, 2));
         } else {
@@ -671,8 +698,8 @@ export function createProgram(): Command {
             formatDiagnostics(activeDiagnostics);
           }
 
-          if (options.html) {
-            console.log(pc.dim(`\n  HTML report written to ${path.resolve(options.html)}`));
+          if (htmlOutPath) {
+            console.log(pc.dim(`\n  HTML report written to ${htmlOutPath}`));
           }
         }
 

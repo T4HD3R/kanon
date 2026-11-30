@@ -1,6 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { CssTokenRecord } from "@kanon/core";
+import type { CssTokenRecord } from "@kanon-ui/core";
+import { assertWithinBoundary } from "./config-discovery.js";
+import {
+  detectTableColumnMap,
+  isCssLikeValue,
+  isMarkdownTableSeparator,
+  type TableColumnMap,
+} from "./doc-scanner.js";
 
 export const KANON_TOKENS_START = "<!-- kanon:tokens:start -->";
 export const KANON_TOKENS_END = "<!-- kanon:tokens:end -->";
@@ -21,30 +28,57 @@ interface MarkerBounds {
 
 /**
  * Finds standalone marker lines (`<!-- kanon:tokens:start -->` followed by `<!-- kanon:tokens:end -->`)
- * so inline prose mentions like `` `<!-- kanon:tokens:start -->` `` can never trigger block replacement.
+ * outside Markdown fenced code blocks so inline prose or docs examples never trigger replacement.
  */
 function findManagedTokenBlockBounds(content: string): MarkerBounds | undefined {
-  const startMatch = /^[ \t]*<!--\s*kanon:tokens:start\s*-->[ \t]*$/m.exec(content);
-  if (!startMatch || startMatch.index === undefined) {
-    return undefined;
-  }
-  const afterStart = startMatch.index + startMatch[0].length;
-  const rest = content.slice(afterStart);
-  const endMatch = /^[ \t]*<!--\s*kanon:tokens:end\s*-->[ \t]*$/m.exec(rest);
-  if (!endMatch || endMatch.index === undefined) {
-    return undefined;
+  const lineRegex = /[^\r\n]*(?:\r?\n|$)/g;
+  let activeFence: { char: "`" | "~"; len: number } | undefined;
+  let startInfo: { endOffset: number; line: number } | undefined;
+
+  let lineNumber = 0;
+  let match: RegExpExecArray | null;
+  while ((match = lineRegex.exec(content)) !== null) {
+    const rawLine = match[0];
+    if (rawLine.length === 0) {
+      break;
+    }
+    lineNumber += 1;
+    const lineText = rawLine.replace(/\r?\n$/, "");
+    const trimmed = lineText.trim();
+
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1] ?? "";
+      const char = marker[0] as "`" | "~";
+      if (!activeFence) {
+        activeFence = { char, len: marker.length };
+      } else if (
+        activeFence.char === char &&
+        marker.length >= activeFence.len &&
+        trimmed.slice(marker.length).trim() === ""
+      ) {
+        activeFence = undefined;
+      }
+      continue;
+    }
+
+    if (activeFence) {
+      continue;
+    }
+
+    if (!startInfo && /^<!--\s*kanon:tokens:start\s*-->$/.test(trimmed)) {
+      startInfo = { endOffset: match.index + lineText.length, line: lineNumber };
+    } else if (startInfo && /^<!--\s*kanon:tokens:end\s*-->$/.test(trimmed)) {
+      return {
+        startLineEndOffset: startInfo.endOffset,
+        endLineStartOffset: match.index,
+        startLine: startInfo.line,
+        endLine: lineNumber,
+      };
+    }
   }
 
-  const endLineStartOffset = afterStart + endMatch.index;
-  const startLine = content.slice(0, startMatch.index).split(/\r?\n/).length;
-  const endLine = content.slice(0, endLineStartOffset).split(/\r?\n/).length;
-
-  return {
-    startLineEndOffset: afterStart,
-    endLineStartOffset,
-    startLine,
-    endLine,
-  };
+  return undefined;
 }
 
 export function getManagedTokenBlockLineRange(
@@ -58,20 +92,6 @@ export function hasManagedTokenBlock(content: string): boolean {
   return findManagedTokenBlockBounds(content) !== undefined;
 }
 
-/**
- * Ensures a file path to be mutated stays strictly within `boundaryRoot`.
- */
-function assertWithinBoundary(boundaryRoot: string, targetAbsPath: string): void {
-  const normRoot = path.resolve(boundaryRoot);
-  const normTarget = path.resolve(targetAbsPath);
-  const rel = path.relative(normRoot, normTarget);
-  if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
-    throw new Error(
-      `Refusing to write design doc outside repository boundary: "${targetAbsPath}" is outside "${normRoot}".`,
-    );
-  }
-}
-
 function renderManagedTokenTable(cssTokens: readonly CssTokenRecord[]): string {
   const rows = cssTokens.filter((t) => Boolean(t.lightValue));
   const lines: string[] = ["| Token | Light Value | Dark Value |", "| :--- | :--- | :--- |"];
@@ -83,12 +103,51 @@ function renderManagedTokenTable(cssTokens: readonly CssTokenRecord[]): string {
   return lines.join("\n");
 }
 
-function isCssLikeValue(val: string | undefined): val is string {
-  return (
-    val !== undefined &&
-    !/^\d+(?:\.\d+)?deg$/i.test(val) &&
-    /^(oklch|rgb|hsl|#|var\(|--alpha\(|color-mix\(|\d+(?:\.\d+)?(?:px|rem|em|%|ms|s)$)/i.test(val)
-  );
+function syncCellValues(
+  cellText: string,
+  tokenNames: readonly (string | undefined)[],
+  cssByName: ReadonlyMap<string, CssTokenRecord>,
+  field: "lightValue" | "darkValue",
+  remainingMissing: Set<string>,
+): { nextCell: string; updatedCount: number } {
+  const valueMatches = [...cellText.matchAll(/`([^`]+)`/g)];
+  let nextCell = cellText;
+  let updatedCount = 0;
+
+  for (let idx = tokenNames.length - 1; idx >= 0; idx -= 1) {
+    const tokenName = tokenNames[idx];
+    if (!tokenName || tokenName.includes("*")) {
+      continue;
+    }
+    const cssToken = cssByName.get(tokenName);
+    if (!cssToken) {
+      if (field === "lightValue") {
+        remainingMissing.add(tokenName);
+      }
+      continue;
+    }
+    const expected = cssToken[field];
+    if (!expected) {
+      continue;
+    }
+
+    const valMatch = valueMatches[idx] ?? (tokenNames.length === 1 ? valueMatches[0] : undefined);
+    const currentVal = valMatch?.[1]?.trim();
+    if (
+      valMatch &&
+      valMatch.index !== undefined &&
+      isCssLikeValue(currentVal) &&
+      currentVal.replace(/\s+/g, " ") !== expected
+    ) {
+      // Splice by offset instead of String.prototype.replace to avoid `$` substitution hazards
+      const spanStart = valMatch.index;
+      const spanEnd = spanStart + valMatch[0].length;
+      nextCell = `${nextCell.slice(0, spanStart)}\`${expected}\`${nextCell.slice(spanEnd)}`;
+      updatedCount += 1;
+    }
+  }
+
+  return { nextCell, updatedCount };
 }
 
 function syncInlineRows(
@@ -101,72 +160,114 @@ function syncInlineRows(
   let updatedCount = 0;
   const remainingMissing = new Set<string>();
 
+  let activeFence: { char: "`" | "~"; len: number } | undefined;
+  let currentCols: TableColumnMap = { tokenCol: 0, lightCol: 1 };
+  let prevHeaderCells: string[] | undefined;
+
   const nextLines = lines.map((line) => {
-    if (!line.trim().startsWith("|")) {
+    const trimmed = line.trim();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1] ?? "";
+      const char = marker[0] as "`" | "~";
+      if (!activeFence) {
+        activeFence = { char, len: marker.length };
+      } else if (
+        activeFence.char === char &&
+        marker.length >= activeFence.len &&
+        trimmed.slice(marker.length).trim() === ""
+      ) {
+        activeFence = undefined;
+      }
+      prevHeaderCells = undefined;
       return line;
     }
+
+    if (activeFence) {
+      return line;
+    }
+
+    if (!trimmed.startsWith("|")) {
+      currentCols = { tokenCol: 0, lightCol: 1 };
+      prevHeaderCells = undefined;
+      return line;
+    }
+
     const rawParts = line.split("|");
     // Support both trailing-pipe (`| a | b |` -> length >= 4) and pipe-less end (`| a | b` -> length === 3)
     if (rawParts.length < 3) {
       return line;
     }
-    const firstCell = (rawParts[1] ?? "").trim();
-    const secondCell = rawParts[2] ?? "";
-    if (firstCell.includes("..")) {
+
+    const trimmedCells = trimmed
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((c) => c.trim());
+
+    if (isMarkdownTableSeparator(trimmedCells)) {
+      if (prevHeaderCells) {
+        const detected = detectTableColumnMap(prevHeaderCells);
+        if (detected) {
+          currentCols = detected;
+        }
+      }
       return line;
     }
 
-    const tokenMatches = [...firstCell.matchAll(/`(--[a-zA-Z0-9_-]+)`/g)];
+    if (!trimmed.includes("`--")) {
+      prevHeaderCells = trimmedCells;
+      return line;
+    }
+
+    // rawParts[0] is before the leading pipe, so column `c` lives at `rawParts[c + 1]`
+    const tokenPartIdx = currentCols.tokenCol + 1;
+    const lightPartIdx = currentCols.lightCol + 1;
+    const darkPartIdx = currentCols.darkCol !== undefined ? currentCols.darkCol + 1 : undefined;
+
+    const tokenCell = (rawParts[tokenPartIdx] ?? "").trim();
+    if (tokenCell.includes("..")) {
+      return line;
+    }
+
+    const tokenMatches = [...tokenCell.matchAll(/`(--[a-zA-Z0-9_-]+)`/g)];
     if (tokenMatches.length === 0) {
       return line;
     }
+    const tokenNames = tokenMatches.map((m) => m[1]);
 
-    // Collect backticked value spans in the second cell so both single-token and multi-token rows can sync
-    const valueMatches = [...secondCell.matchAll(/`([^`]+)`/g)];
-    let cellUpdated = false;
-    let nextSecondCell = secondCell;
-
-    for (let idx = tokenMatches.length - 1; idx >= 0; idx -= 1) {
-      const tokenName = tokenMatches[idx]?.[1];
-      if (!tokenName || tokenName.includes("*")) {
-        continue;
-      }
-      const cssToken = cssByName.get(tokenName);
-      if (!cssToken) {
-        remainingMissing.add(tokenName);
-        continue;
-      }
-      if (!cssToken.lightValue) {
-        continue;
-      }
-
-      const valMatch =
-        valueMatches[idx] ?? (tokenMatches.length === 1 ? valueMatches[0] : undefined);
-      const currentVal = valMatch?.[1]?.trim();
-      if (
-        valMatch &&
-        valMatch.index !== undefined &&
-        isCssLikeValue(currentVal) &&
-        currentVal.replace(/\s+/g, " ") !== cssToken.lightValue
-      ) {
-        // Splice by offset instead of String.prototype.replace to avoid `$` substitution hazards
-        const spanStart = valMatch.index;
-        const spanEnd = spanStart + valMatch[0].length;
-        nextSecondCell =
-          nextSecondCell.slice(0, spanStart) +
-          `\`${cssToken.lightValue}\`` +
-          nextSecondCell.slice(spanEnd);
-        updatedCount += 1;
-        cellUpdated = true;
+    let rowChanged = false;
+    if (lightPartIdx < rawParts.length) {
+      const lightRes = syncCellValues(
+        rawParts[lightPartIdx] ?? "",
+        tokenNames,
+        cssByName,
+        "lightValue",
+        remainingMissing,
+      );
+      if (lightRes.updatedCount > 0) {
+        rawParts[lightPartIdx] = lightRes.nextCell;
+        updatedCount += lightRes.updatedCount;
+        rowChanged = true;
       }
     }
 
-    if (cellUpdated) {
-      rawParts[2] = nextSecondCell;
-      return rawParts.join("|");
+    if (darkPartIdx !== undefined && darkPartIdx < rawParts.length) {
+      const darkRes = syncCellValues(
+        rawParts[darkPartIdx] ?? "",
+        tokenNames,
+        cssByName,
+        "darkValue",
+        remainingMissing,
+      );
+      if (darkRes.updatedCount > 0) {
+        rawParts[darkPartIdx] = darkRes.nextCell;
+        updatedCount += darkRes.updatedCount;
+        rowChanged = true;
+      }
     }
 
-    return line;
+    return rowChanged ? rawParts.join("|") : line;
   });
 
   return {
@@ -180,7 +281,7 @@ function syncInlineRows(
  * Synchronizes a Markdown design doc against CSS source-of-truth tokens.
  * - Enforces repository boundary containment before any write.
  * - If standalone `<!-- kanon:tokens:start/end -->` markers exist, regenerates the managed table in place.
- * - Otherwise updates drifted CSS values in existing table rows without deleting human prose.
+ * - Otherwise updates drifted light/dark CSS values in existing table rows without deleting human prose.
  * - Pass `initBlock: true` to append a managed block when markers are absent.
  */
 export function syncDesignDoc(
@@ -189,7 +290,7 @@ export function syncDesignDoc(
   options?: { initBlock?: boolean; boundaryRoot?: string },
 ): DocSyncResult {
   if (options?.boundaryRoot) {
-    assertWithinBoundary(options.boundaryRoot, docAbsPath);
+    assertWithinBoundary(options.boundaryRoot, docAbsPath, "design doc");
   }
 
   const exists = existsSync(docAbsPath);

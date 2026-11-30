@@ -7,14 +7,11 @@ export const KANON_PATHS = {
   dir: KANON_DIR,
   config: `${KANON_DIR}/config.json`,
   baseline: `${KANON_DIR}/baseline.json`,
-  tokens: `${KANON_DIR}/tokens.json`,
   specsDir: `${KANON_DIR}/specs`,
   assets: `${KANON_DIR}/assets.json`,
-  presetsDir: `${KANON_DIR}/presets`,
   cacheDir: `${KANON_DIR}/.cache`,
   inventory: `${KANON_DIR}/.cache/inventory.json`,
   context: `${KANON_DIR}/.cache/context.md`,
-  report: `${KANON_DIR}/.cache/report.json`,
   reportHtml: `${KANON_DIR}/.cache/report.html`,
   verifyDir: `${KANON_DIR}/.cache/verify`,
 } as const;
@@ -109,6 +106,8 @@ export const KanonConfigSchema = z.object({
     .object({
       tokenDrift: RuleSeveritySchema.default("error"),
       undefinedToken: RuleSeveritySchema.default("error"),
+      missingCssEntry: RuleSeveritySchema.default("error"),
+      brokenAsset: RuleSeveritySchema.default("error"),
       shadowUi: RuleSeveritySchema.default("warn"),
       unusedPrimitives: RuleSeveritySchema.default("warn"),
       repeatedArbitraryValues: RuleSeveritySchema.default("warn"),
@@ -121,6 +120,8 @@ export const KanonConfigSchema = z.object({
     .default({
       tokenDrift: "error",
       undefinedToken: "error",
+      missingCssEntry: "error",
+      brokenAsset: "error",
       shadowUi: "warn",
       unusedPrimitives: "warn",
       repeatedArbitraryValues: "warn",
@@ -208,6 +209,7 @@ export const DocTokenRecordSchema = z.object({
   file: z.string().min(1),
   line: z.number().int().positive(),
   lightValue: z.string().optional(),
+  darkValue: z.string().optional(),
 });
 export type DocTokenRecord = z.infer<typeof DocTokenRecordSchema>;
 
