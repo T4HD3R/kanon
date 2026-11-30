@@ -11,8 +11,22 @@
  */
 export type InlineIgnoreMap = ReadonlyMap<number, ReadonlySet<string>>;
 
+interface InvalidIgnoreDirective {
+  line: number;
+  column: number;
+  endColumn: number;
+  directive: string;
+  reason: "missing-reason";
+}
+
+export interface ParsedInlineIgnores {
+  ignores: InlineIgnoreMap;
+  invalid: InvalidIgnoreDirective[];
+}
+
 const DIRECTIVE_BODY_REGEX =
   /^\s*(kanon-ignore-next-line|kanon-ignore)\s+([a-z0-9/,\s-]+?)\s+--\s+(\S[\s\S]*)$/i;
+const DIRECTIVE_PREFIX_REGEX = /^\s*(kanon-ignore-next-line|kanon-ignore)\b/i;
 
 function addSuppressedRules(map: Map<number, Set<string>>, line: number, rawRules: string): void {
   const rules = rawRules
@@ -29,42 +43,61 @@ function addSuppressedRules(map: Map<number, Set<string>>, line: number, rawRule
   map.set(line, existing);
 }
 
-/**
- * Extracts comment bodies on a single line (block `/* ... *\/`, HTML `<!-- ... -->`, and `// ...`)
- * so directive parsing can never consume closing comment tokens or trailing code as a fake reason.
- */
-function extractLineCommentBodies(lineText: string): string[] {
-  const bodies: string[] = [];
+interface CommentBody {
+  text: string;
+  column: number;
+  endColumn: number;
+}
+
+function extractLineCommentBodies(lineText: string): CommentBody[] {
+  const bodies: CommentBody[] = [];
   let masked = lineText;
 
   for (const match of lineText.matchAll(/\/\*([\s\S]*?)\*\//g)) {
     if (match[1] !== undefined) {
-      bodies.push(match[1]);
+      const idx = match.index ?? 0;
+      bodies.push({
+        text: match[1],
+        column: idx + 1,
+        endColumn: idx + match[0].length + 1,
+      });
     }
   }
-  masked = masked.replace(/\/\*[\s\S]*?\*\//g, " ");
+  masked = masked.replace(/\/\*[\s\S]*?\*\//g, (m) => " ".repeat(m.length));
 
   for (const match of masked.matchAll(/<!--([\s\S]*?)-->/g)) {
     if (match[1] !== undefined) {
-      bodies.push(match[1]);
+      const idx = match.index ?? 0;
+      bodies.push({
+        text: match[1],
+        column: idx + 1,
+        endColumn: idx + match[0].length + 1,
+      });
     }
   }
-  masked = masked.replace(/<!--[\s\S]*?-->/g, " ");
+  masked = masked.replace(/<!--([\s\S]*?)-->/g, (m) => " ".repeat(m.length));
 
-  // Match `//` line comment outside URLs (avoid matching `https://`)
-  const lineComment = masked.match(/(?:^|[^:])\/\/(.*)$/);
+  const lineComment = /(?:^|[^:])\/\/(.*)$/.exec(masked);
   if (lineComment?.[1] !== undefined) {
-    bodies.push(lineComment[1]);
+    const slashIdx = masked.indexOf("//", lineComment.index);
+    const col = slashIdx >= 0 ? slashIdx + 1 : lineComment.index + 1;
+    bodies.push({
+      text: lineComment[1],
+      column: col,
+      endColumn: lineText.length + 1,
+    });
   }
 
   return bodies;
 }
 
 /**
- * Parses reasoned inline suppression directives from JS/TS/JSX/CSS/Astro source text.
+ * Parses reasoned inline suppression directives and also reports malformed directives
+ * (such as those missing `-- <reason>`) so agents receive actionable diagnostics.
  */
-export function parseInlineIgnores(source: string): InlineIgnoreMap {
+export function parseInlineIgnoresDetailed(source: string): ParsedInlineIgnores {
   const ignores = new Map<number, Set<string>>();
+  const invalid: InvalidIgnoreDirective[] = [];
   const lines = source.split(/\r?\n/);
 
   for (let idx = 0; idx < lines.length; idx += 1) {
@@ -73,23 +106,32 @@ export function parseInlineIgnores(source: string): InlineIgnoreMap {
     const currentLine = idx + 1;
 
     for (const body of commentBodies) {
-      const match = body.trim().match(DIRECTIVE_BODY_REGEX);
-      if (!match) {
-        continue;
-      }
-      const directive = match[1]?.toLowerCase();
-      const rawRules = match[2] ?? "";
-      const reason = (match[3] ?? "").trim();
-      if (!directive || reason.length === 0) {
-        continue;
+      const trimmed = body.text.trim();
+      const match = trimmed.match(DIRECTIVE_BODY_REGEX);
+      if (match) {
+        const directive = match[1]?.toLowerCase();
+        const rawRules = match[2] ?? "";
+        const reason = (match[3] ?? "").trim();
+        if (directive && reason.length > 0) {
+          const targetLine = directive === "kanon-ignore-next-line" ? currentLine + 1 : currentLine;
+          addSuppressedRules(ignores, targetLine, rawRules);
+          continue;
+        }
       }
 
-      const targetLine = directive === "kanon-ignore-next-line" ? currentLine + 1 : currentLine;
-      addSuppressedRules(ignores, targetLine, rawRules);
+      if (DIRECTIVE_PREFIX_REGEX.test(trimmed)) {
+        invalid.push({
+          line: currentLine,
+          column: body.column,
+          endColumn: Math.max(body.column + 1, body.endColumn),
+          directive: trimmed,
+          reason: "missing-reason",
+        });
+      }
     }
   }
 
-  return ignores;
+  return { ignores, invalid };
 }
 
 /**

@@ -182,10 +182,13 @@ export function scanDesignDoc(absPath: string, relPath: string): DocTokenRecord[
       const darkCss = isCssLikeValue(darkVal) ? darkVal.replace(/\s+/g, " ") : undefined;
 
       if (!seen.has(name)) {
+        const tokenOffset = line.indexOf(name);
+        const column = tokenOffset >= 0 ? tokenOffset + 1 : 1;
         seen.set(name, {
           name,
           file: relPath,
           line: lineNumber,
+          column,
           ...(lightCss !== undefined ? { lightValue: lightCss } : {}),
           ...(darkCss !== undefined ? { darkValue: darkCss } : {}),
         });

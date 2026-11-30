@@ -8,20 +8,30 @@ import {
   ComponentsJsonSchema,
   type CustomCssClassRecord,
   type Diagnostic,
+  type InvalidIgnoreRecord,
   type Inventory,
   KANON_PATHS,
   type KanonConfig,
+  type PrimitiveRecord,
   type SourceLocation,
   type TokenReferenceRecord,
+  type TokenUtilityUsageRecord,
+  type UndefinedUtilityRecord,
 } from "@kanon-ui/core";
 import { glob } from "tinyglobby";
 import { type BrokenAssetFinding, evaluateRules, matchShadowPrimitive } from "./check.js";
-import { scanPrimitiveFile, scanSourceFile, type UiImportContext } from "./code-scanner.js";
+import {
+  scanPrimitiveFile,
+  scanPrimitiveInternalImports,
+  scanSourceFile,
+  type UiImportContext,
+} from "./code-scanner.js";
 import { findWorkspaceRoot, loadPathAliases, resolveRealPath } from "./config-discovery.js";
-import { renderContextMarkdown } from "./context-renderer.js";
+import { renderContextMarkdown, resolvePrimitiveImportPath } from "./context-renderer.js";
 import { scanCssGraph } from "./css-scanner.js";
 import { scanDesignDoc } from "./doc-scanner.js";
 import { getManagedTokenBlockLineRange } from "./doc-sync.js";
+import { checkUndefinedThemeUtility, resolveUtilityThemeTokens } from "./tailwind-theme.js";
 
 export {
   applyBaseline,
@@ -192,6 +202,7 @@ export async function scanRepository(
   const hasCss = cssResult.cssFiles.length > 0;
   const definedTokens = new Set<string>(cssResult.definedTokens);
   const tokenReferences: TokenReferenceRecord[] = [...cssResult.tokenReferences];
+  const invalidIgnores: InvalidIgnoreRecord[] = [...cssResult.invalidIgnores];
 
   // 2. Scan DESIGN.md (if present) for doc-to-code token drift checks
   const docAbsPath = path.resolve(rootDir, config.designDoc);
@@ -221,13 +232,21 @@ export async function scanRepository(
   const primitiveResults = primitivePaths
     .toSorted()
     .map((absPath) => scanPrimitiveFile(rootDir, absPath));
-  const primitives = primitiveResults.map((r) => r.record);
+  const primitives: PrimitiveRecord[] = [];
+  const primitiveAbsByName = new Map<string, string>();
   const exportToPrimitive = new Map<string, string>();
   for (const r of primitiveResults) {
     for (const tok of r.definedInlineTokens) {
       definedTokens.add(tok);
     }
     tokenReferences.push(...r.tokenReferences);
+    invalidIgnores.push(...r.invalidIgnores);
+    if (!r.record) {
+      continue;
+    }
+    r.record.importSpecifier = resolvePrimitiveImportPath(r.record.file, config);
+    primitives.push(r.record);
+    primitiveAbsByName.set(r.record.name, r.absPath);
     for (const expName of r.record.exports) {
       if (!exportToPrimitive.has(expName)) {
         exportToPrimitive.set(expName, r.record.name);
@@ -237,7 +256,7 @@ export async function scanRepository(
   const primitiveByName = new Map(primitives.map((p) => [p.name, p]));
   const knownPrimitiveNames = new Set(primitiveByName.keys());
 
-  // 4. Scan application source files (excluding UI primitives directory)
+  // 4. Build import context and scan inter-primitive imports inside uiDir
   const pathAliases = loadPathAliases(rootDir);
   const uiImportCtx: UiImportContext = {
     rootDir,
@@ -249,6 +268,23 @@ export async function scanRepository(
     exportToPrimitive,
   };
 
+  const primitiveDeps = new Map<string, string[]>();
+  const internalImporters = new Map<string, Set<string>>();
+  for (const prim of primitives) {
+    const absPath = primitiveAbsByName.get(prim.name);
+    if (!absPath) {
+      continue;
+    }
+    const deps = scanPrimitiveInternalImports(absPath, uiImportCtx);
+    primitiveDeps.set(prim.name, deps);
+    for (const depName of deps) {
+      const set = internalImporters.get(depName) ?? new Set<string>();
+      set.add(prim.file);
+      internalImporters.set(depName, set);
+    }
+  }
+
+  // 5. Scan application source files (excluding UI primitives directory)
   const ignorePatterns = [...config.exclude];
   if (!uiDirNorm.startsWith("..")) {
     ignorePatterns.push(`${uiDirNorm}/**`);
@@ -268,10 +304,51 @@ export async function scanRepository(
   });
 
   const files = [];
+  const appImporters = new Map<string, Set<string>>();
   const arbitraryMap = new Map<string, { files: Set<string>; locations: SourceLocation[] }>();
   const customClassLocations = new Map<string, SourceLocation[]>();
   const ignoredGodViewFiles = new Set<string>();
   const ignoredStateSoupFiles = new Set<string>();
+
+  const tokenUtilityMap = new Map<
+    string,
+    {
+      count: number;
+      utilities: Set<string>;
+      files: Map<string, { count: number; utilities: Set<string>; lines: Set<number> }>;
+    }
+  >();
+  const undefinedUtilityMap = new Map<
+    string,
+    {
+      utility: string;
+      expectedToken: string;
+      namespace: string;
+      file: string;
+      locations: SourceLocation[];
+    }
+  >();
+
+  const shouldCheckUndefinedUtilities =
+    hasCss && (cssResult.importsTailwind || cssResult.themeTokens.size > 0);
+
+  const recordTokenUtility = (tokenName: string, utility: string, file: string, line: number) => {
+    let entry = tokenUtilityMap.get(tokenName);
+    if (!entry) {
+      entry = { count: 0, utilities: new Set(), files: new Map() };
+      tokenUtilityMap.set(tokenName, entry);
+    }
+    entry.count += 1;
+    entry.utilities.add(utility);
+    let fileEntry = entry.files.get(file);
+    if (!fileEntry) {
+      fileEntry = { count: 0, utilities: new Set(), lines: new Set() };
+      entry.files.set(file, fileEntry);
+    }
+    fileEntry.count += 1;
+    fileEntry.utilities.add(utility);
+    fileEntry.lines.add(line);
+  };
 
   for (const absPath of sourcePaths.toSorted()) {
     const contribution = scanSourceFile(absPath, uiImportCtx);
@@ -288,12 +365,12 @@ export async function scanRepository(
       definedTokens.add(tok);
     }
     tokenReferences.push(...contribution.tokenReferences);
+    invalidIgnores.push(...contribution.invalidIgnores);
 
     for (const primName of contribution.record.uiImports) {
-      const target = primitiveByName.get(primName);
-      if (target) {
-        target.usageCount += 1;
-      }
+      const set = appImporters.get(primName) ?? new Set<string>();
+      set.add(contribution.record.file);
+      appImporters.set(primName, set);
     }
 
     for (const arb of contribution.arbitraryValues) {
@@ -302,16 +379,122 @@ export async function scanRepository(
         locations: [],
       };
       entry.files.add(contribution.record.file);
-      entry.locations.push({ file: contribution.record.file, line: arb.line });
+      entry.locations.push({
+        file: contribution.record.file,
+        line: arb.line,
+        column: arb.column,
+        endLine: arb.endLine,
+        endColumn: arb.endColumn,
+      });
       arbitraryMap.set(arb.value, entry);
     }
 
     for (const tok of contribution.classTokens) {
-      if (cssResult.customClasses.has(tok.value)) {
+      if (!tok.ignoredShadowUi && cssResult.customClasses.has(tok.value)) {
         const list = customClassLocations.get(tok.value) ?? [];
-        list.push({ file: contribution.record.file, line: tok.line });
+        list.push({
+          file: contribution.record.file,
+          line: tok.line,
+          column: tok.column,
+          endLine: tok.endLine,
+          endColumn: tok.endColumn,
+        });
         customClassLocations.set(tok.value, list);
       }
+
+      if (cssResult.themeTokens.size > 0) {
+        const resolvedUtil = resolveUtilityThemeTokens(tok.value, cssResult.themeTokens);
+        if (resolvedUtil) {
+          for (const themeTok of resolvedUtil.themeTokens) {
+            recordTokenUtility(themeTok, resolvedUtil.utility, contribution.record.file, tok.line);
+            const aliasedTargets = cssResult.themeAliases.get(themeTok);
+            if (aliasedTargets) {
+              for (const underlying of aliasedTargets) {
+                recordTokenUtility(
+                  underlying,
+                  resolvedUtil.utility,
+                  contribution.record.file,
+                  tok.line,
+                );
+              }
+            }
+          }
+        }
+      }
+
+      if (shouldCheckUndefinedUtilities && !tok.ignoredUndefinedUtility) {
+        const undef = checkUndefinedThemeUtility(
+          tok.value,
+          cssResult.themeTokens,
+          cssResult.knownCssClasses,
+        );
+        if (undef) {
+          const key = `${contribution.record.file}::${undef.utility}`;
+          let bucket = undefinedUtilityMap.get(key);
+          if (!bucket) {
+            bucket = {
+              utility: undef.utility,
+              expectedToken: undef.expectedToken,
+              namespace: undef.namespace,
+              file: contribution.record.file,
+              locations: [],
+            };
+            undefinedUtilityMap.set(key, bucket);
+          }
+          bucket.locations.push({
+            file: contribution.record.file,
+            line: tok.line,
+            column: tok.column,
+            endLine: tok.endLine,
+            endColumn: tok.endColumn,
+          });
+        }
+      }
+    }
+  }
+
+  // 6. Resolve transitive primitive reachability from application code
+  const reachablePrimitives = new Set<string>();
+  const queue: string[] = [];
+  for (const [primName, importers] of appImporters) {
+    if (importers.size > 0 && knownPrimitiveNames.has(primName)) {
+      reachablePrimitives.add(primName);
+      queue.push(primName);
+    }
+  }
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current) {
+      continue;
+    }
+    for (const dep of primitiveDeps.get(current) ?? []) {
+      if (!reachablePrimitives.has(dep) && knownPrimitiveNames.has(dep)) {
+        reachablePrimitives.add(dep);
+        queue.push(dep);
+      }
+    }
+  }
+
+  const reachablePrimitiveFiles = new Set<string>();
+  for (const name of reachablePrimitives) {
+    const prim = primitiveByName.get(name);
+    if (prim) {
+      reachablePrimitiveFiles.add(prim.file);
+    }
+  }
+
+  for (const prim of primitives) {
+    const directFiles = appImporters.get(prim.name) ?? new Set<string>();
+    const uiFiles = internalImporters.get(prim.name) ?? new Set<string>();
+    const allImporterFiles = [...new Set([...directFiles, ...uiFiles])].toSorted();
+    if (allImporterFiles.length > 0) {
+      prim.importers = allImporterFiles;
+    }
+    if (reachablePrimitives.has(prim.name)) {
+      const reachableUiCount = [...uiFiles].filter((f) => reachablePrimitiveFiles.has(f)).length;
+      prim.usageCount = directFiles.size + reachableUiCount;
+    } else {
+      prim.usageCount = 0;
     }
   }
 
@@ -327,6 +510,7 @@ export async function scanRepository(
         className,
         file: decl.file,
         line: decl.line,
+        column: decl.column,
         usageCount: locations.length,
         locations,
       };
@@ -346,6 +530,47 @@ export async function scanRepository(
       locations: meta.locations,
     }))
     .toSorted((a, b) => b.count - a.count || a.value.localeCompare(b.value));
+
+  const tokenUtilityUsages: TokenUtilityUsageRecord[] = [...tokenUtilityMap.entries()]
+    .map(([token, meta]) => ({
+      token,
+      count: meta.count,
+      utilities: [...meta.utilities].toSorted(),
+      files: [...meta.files.entries()]
+        .map(([file, fMeta]) => ({
+          file,
+          count: fMeta.count,
+          utilities: [...fMeta.utilities].toSorted(),
+          lines: [...fMeta.lines].toSorted((a, b) => a - b),
+        }))
+        .toSorted((a, b) => b.count - a.count || a.file.localeCompare(b.file)),
+    }))
+    .toSorted((a, b) => b.count - a.count || a.token.localeCompare(b.token));
+
+  const undefinedUtilities: UndefinedUtilityRecord[] = [...undefinedUtilityMap.values()]
+    .map((bucket) => {
+      const first = bucket.locations[0];
+      const rec: UndefinedUtilityRecord = {
+        utility: bucket.utility,
+        expectedToken: bucket.expectedToken,
+        namespace: bucket.namespace,
+        file: bucket.file,
+        line: first?.line ?? 1,
+        locations: bucket.locations,
+      };
+      if (first?.column !== undefined) rec.column = first.column;
+      if (first?.endLine !== undefined) rec.endLine = first.endLine;
+      if (first?.endColumn !== undefined) rec.endColumn = first.endColumn;
+      return rec;
+    })
+    .toSorted(
+      (a, b) =>
+        a.file.localeCompare(b.file) || a.line - b.line || a.utility.localeCompare(b.utility),
+    );
+
+  const sortedInvalidIgnores = invalidIgnores.toSorted(
+    (a, b) => a.file.localeCompare(b.file) || a.line - b.line,
+  );
 
   const brokenAssets = validateAssetManifest(cwd, rootDir, workspaceRoot);
 
@@ -371,11 +596,16 @@ export async function scanRepository(
     root: rootDir,
     durationMs,
     ...(hasCss ? { cssEntry: effectiveCssEntry, cssFiles: cssResult.cssFiles } : {}),
+    ...(cssResult.primaryTokenFile ? { primaryTokenFile: cssResult.primaryTokenFile } : {}),
+    ...(cssResult.primaryTokenBlock ? { primaryTokenBlock: cssResult.primaryTokenBlock } : {}),
     ...(hasDoc ? { designDoc: config.designDoc } : {}),
     primitives,
     cssTokens: cssResult.tokens,
     docTokens,
     tokenReferences,
+    ...(tokenUtilityUsages.length > 0 ? { tokenUtilityUsages } : {}),
+    ...(undefinedUtilities.length > 0 ? { undefinedUtilities } : {}),
+    ...(sortedInvalidIgnores.length > 0 ? { invalidIgnores: sortedInvalidIgnores } : {}),
     customCssClasses,
     arbitraryValues,
     files,
@@ -383,6 +613,7 @@ export async function scanRepository(
 
   const diagnostics = evaluateRules(inventory, config, {
     definedTokens,
+    themeTokens: cssResult.themeTokens,
     ...(managedDocBlockRange ? { managedDocBlockRange } : {}),
     ignoredShadowClasses,
     ignoredGodViewFiles,

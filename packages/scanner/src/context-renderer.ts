@@ -183,7 +183,11 @@ export function renderContextMarkdown(
     lines.push("## Active Engineering Guardrails & Agent Advisories", "");
     const maxListed = 50;
     for (const d of diagnostics.slice(0, maxListed)) {
-      const fixNote = d.fix?.command ? ` (fix: \`${d.fix.command}\`)` : "";
+      const fixCmd =
+        d.fix && "command" in d.fix && typeof d.fix.command === "string"
+          ? d.fix.command
+          : undefined;
+      const fixNote = fixCmd ? ` (fix: \`${fixCmd}\`)` : "";
       lines.push(
         `- **[${d.severity.toUpperCase()}] \`${d.ruleId}\`** (\`${d.file}:${d.line}\`): ${d.message}${fixNote}`,
       );

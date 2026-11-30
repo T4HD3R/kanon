@@ -143,15 +143,18 @@ describe("@kanon-ui/scanner", () => {
     expect(tokenDrifts[0]?.line).toBe(3);
     expect(tokenDrifts[0]?.items).toEqual(["--accent-text", "--primary"]);
     expect(tokenDrifts[0]?.locations).toEqual([
-      { file: "DESIGN.md", line: 3 },
-      { file: "DESIGN.md", line: 4 },
+      { file: "DESIGN.md", line: 3, column: 4 },
+      { file: "DESIGN.md", line: 4, column: 4 },
     ]);
-    expect(tokenDrifts[0]?.fix?.command).toBe("kanon sync");
+    expect(tokenDrifts[0]?.fix?.kind).toBe("refactor");
+    if (tokenDrifts[0]?.fix?.kind === "refactor") {
+      expect(tokenDrifts[0].fix.command).toBe("kanon sync");
+    }
 
     // Repeated arbitrary value lists EVERY file:line location (all 5 lines)
     const arbDiag = result.diagnostics.find((d) => d.ruleId === "kanon/repeated-arbitrary-value");
     expect(arbDiag?.line).toBe(6);
-    expect(arbDiag?.locations).toEqual([
+    expect(arbDiag?.locations?.map((l) => ({ file: l.file, line: l.line }))).toEqual([
       { file: "src/views/Dashboard.tsx", line: 6 },
       { file: "src/views/Dashboard.tsx", line: 7 },
       { file: "src/views/Dashboard.tsx", line: 8 },
@@ -165,7 +168,10 @@ describe("@kanon-ui/scanner", () => {
     );
     expect(shadowPanel?.line).toBe(5);
     expect(shadowPanel?.locations).toHaveLength(3);
-    expect(shadowPanel?.fix?.replacement).toBe("<Card>");
+    expect(shadowPanel?.fix?.kind).toBe("add-import-and-replace");
+    if (shadowPanel?.fix?.kind === "add-import-and-replace") {
+      expect(shadowPanel.fix.replacement).toBe("<Card>");
+    }
 
     // Undefined tokens include exact line numbers
     const undefinedTokens = result.diagnostics
@@ -359,7 +365,12 @@ describe("@kanon-ui/scanner", () => {
     const rawButtonDiag = result.diagnostics.find(
       (d) => d.fingerprint === "kanon/shadow-ui::src/views/Panel.tsx::<button>",
     );
-    expect(rawButtonDiag?.locations).toEqual([{ file: "src/views/Panel.tsx", line: 12 }]);
+    expect(rawButtonDiag?.locations?.map((l) => ({ file: l.file, line: l.line }))).toEqual([
+      { file: "src/views/Panel.tsx", line: 12 },
+    ]);
+    // Missing-reason directive on line 11 also emits kanon/invalid-ignore
+    const invalidIgnore = result.diagnostics.find((d) => d.ruleId === "kanon/invalid-ignore");
+    expect(invalidIgnore?.line).toBe(11);
   });
 
   it("syncs managed and inline DESIGN.md tables so subsequent kanon check passes cleanly", async () => {
@@ -382,8 +393,10 @@ describe("@kanon-ui/scanner", () => {
     const config = KanonConfigSchema.parse({});
     const before = await scanRepository(repo, config);
     expect(before.diagnostics.filter((d) => d.ruleId === "kanon/token-drift")).toHaveLength(1);
-    expect(before.diagnostics[0]?.fix?.kind).toBe("command");
-    expect(before.diagnostics[0]?.fix?.command).toBe("kanon sync");
+    expect(before.diagnostics[0]?.fix?.kind).toBe("run-command");
+    if (before.diagnostics[0]?.fix?.kind === "run-command") {
+      expect(before.diagnostics[0].fix.command).toBe("kanon sync");
+    }
 
     const syncRes = syncDesignDoc(path.join(repo, "DESIGN.md"), before.inventory.cssTokens, {
       boundaryRoot: repo,
@@ -472,7 +485,9 @@ describe("@kanon-ui/scanner", () => {
     const rawButton = result.diagnostics.find(
       (d) => d.fingerprint === "kanon/shadow-ui::src/views/Edge.tsx::<button>",
     );
-    expect(rawButton?.locations).toEqual([{ file: "src/views/Edge.tsx", line: 7 }]);
+    expect(rawButton?.locations?.map((l) => ({ file: l.file, line: l.line }))).toEqual([
+      { file: "src/views/Edge.tsx", line: 7 },
+    ]);
   });
 
   it("syncs drifted inline rows without markers and reports missing tokens without deleting prose", async () => {
@@ -1130,12 +1145,12 @@ describe("@kanon-ui/scanner", () => {
         "const globPatterns = ['a/*', '*/b']; // legacy var(--dead-comment-token) text-[11px]",
         "export function Dashboard() {",
         "  const [s1] = useState(1); const [s2] = useState(2); const [s3] = useState(3);",
-        "  const [s4] = useState(4); const [s5] = useState(5);",
+        "  const [s4] = useState(4); const [s5] = useState(5); const [s6] = useState(6);",
         "  // kanon-ignore-next-line kanon/shadow-ui -- intentional native button in widget",
         "  const ignored = <button type='button'>{title}</button>;",
         "  const bad = <button type='button' className='p-(--spacing-card) text-(length:--missing-step)'>{globPatterns.length}</button>;",
         "  document.documentElement.style.setProperty('--dyn-runtime', '12px');",
-        "  return <section style={{ gap: 'var(--dyn-runtime)' }}>{ignored}{bad}{s1}{s2}{s3}{s4}{s5}</section>;",
+        "  return <section style={{ gap: 'var(--dyn-runtime)' }}>{ignored}{bad}{s1}{s2}{s3}{s4}{s5}{s6}</section>;",
         "}",
       ].join("\n"),
     });
@@ -1158,7 +1173,7 @@ describe("@kanon-ui/scanner", () => {
     // Trailing comment `var(--dead-comment-token)` is stripped, while `--missing-step` and uiDir `--missing-in-primitive` are caught
     const undefTokens = diagnostics
       .filter((d) => d.ruleId === "kanon/undefined-token")
-      .map((d) => `${d.file}:${d.fix?.target}`);
+      .map((d) => `${d.file}:${d.fix?.kind === "define-token" ? d.fix.target : ""}`);
     expect(undefTokens).toContain("src/App.tsx:--missing-step");
     expect(undefTokens).toContain("src/components/ui/button.tsx:--missing-in-primitive");
     expect(undefTokens.some((x) => x.includes("--dead-comment-token"))).toBe(false);
@@ -1169,7 +1184,9 @@ describe("@kanon-ui/scanner", () => {
       (d) => d.ruleId === "kanon/shadow-ui" && d.file === "src/App.tsx",
     );
     expect(rawButtonDiag?.line).toBe(9);
-    expect(rawButtonDiag?.locations).toEqual([{ file: "src/App.tsx", line: 9 }]);
+    expect(rawButtonDiag?.locations?.map((l) => ({ file: l.file, line: l.line }))).toEqual([
+      { file: "src/App.tsx", line: 9 },
+    ]);
 
     // Per-component state-soup: flags Dashboard in App.tsx, ignores useFilters.ts and MultiSmall.tsx
     const soupFiles = diagnostics.filter((d) => d.ruleId === "kanon/state-soup").map((d) => d.file);
@@ -1261,7 +1278,7 @@ describe("@kanon-ui/scanner", () => {
 
     const undef = diagnostics
       .filter((d) => d.ruleId === "kanon/undefined-token")
-      .map((d) => d.fix?.target);
+      .map((d) => (d.fix?.kind === "define-token" ? d.fix.target : undefined));
 
     // Valid inline defs & finite Tailwind v4/Base UI built-ins produce zero false positives
     expect(undef).not.toContain("--primary");
@@ -1315,7 +1332,225 @@ describe("@kanon-ui/scanner", () => {
     // Only `--real-missing` should be flagged; JSX apostrophes, regex literals, and Astro comments stay clean
     const undef = diagnostics
       .filter((d) => d.ruleId === "kanon/undefined-token")
-      .map((d) => d.fix?.target);
+      .map((d) => (d.fix?.kind === "define-token" ? d.fix.target : undefined));
     expect(undef).toEqual(["--real-missing"]);
+  });
+
+  it("passes the full audit Appendix B fixture with zero FPs and exact TPs", async () => {
+    const repo = createFixtureRepo({
+      "components.json": JSON.stringify({
+        style: "new-york",
+        tailwind: { css: "src/styles/globals.css" },
+        aliases: { components: "@/components", ui: "@/components/ui", utils: "@/lib/utils" },
+      }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { jsx: "react-jsx", paths: { "@/*": ["./src/*"] } },
+      }),
+      "package.json": JSON.stringify({
+        name: "fx",
+        dependencies: { tailwindcss: "^4.1.0", react: "^19.0.0" },
+      }),
+      "src/styles/globals.css": [
+        '@import "tailwindcss";',
+        '@import "./theme.css";',
+        ".legacy { color: var(--color-blue-500); padding: var(--spacing); border-radius: var(--radius-lg); font-size: var(--text-sm); }",
+      ].join("\n"),
+      "src/styles/theme.css": [
+        ":root { --primary: oklch(0.2 0 0); --popover: oklch(1 0 0); }",
+        "@theme inline { --color-primary: var(--primary); --color-popover: var(--popover); }",
+      ].join("\n"),
+      "src/components/ui/button.tsx":
+        "export function Button(props: any) { return <button {...props} /> }\n",
+      "src/components/ui/input.tsx":
+        "export function Input(props: any) { return <input {...props} /> }\n",
+      "src/components/ui/skeleton.tsx": "export function Skeleton() { return <div /> }\n",
+      "src/components/ui/sidebar.tsx": [
+        "import { Skeleton } from '@/components/ui/skeleton'",
+        "export function Sidebar() { return <Skeleton /> }",
+      ].join("\n"),
+      "src/app/page.tsx": [
+        "import { Button } from '@/components/ui/button'",
+        "import { Input } from '@/components/ui/input'",
+        "import { Sidebar } from '@/components/ui/sidebar'",
+        "const css = `--font-serif: var(--font-serif);`",
+        "export default function Page() {",
+        "  return (",
+        '    <div className="[--rail:20rem] w-(--rail) left-[calc(var(--rail)*2)] bg-[#3b82f6] text-white text-caption p-[18px]">',
+        '      <div className="w-(--not-defined-anywhere) bg-(--also-undefined)" />',
+        "      <div style={{ color: 'var(--popover-made-up)' }} />",
+        '      <form><input type="hidden" name="a" value="1" /><input type="file" /><input type="color" /></form>',
+        "      {/* kanon-ignore-next-line kanon/shadow-ui */}",
+        "      <button>no reason</button>",
+        "      <Button>ok</Button><Input /><Sidebar />{css}",
+        "    </div>",
+        "  )",
+        "}",
+      ].join("\n"),
+    });
+
+    const discovered = discoverProjectConfig(repo);
+    const { inventory, diagnostics } = await scanRepository(repo, discovered.config);
+
+    // Only the 3 genuinely undefined tokens are flagged
+    const undefTokens = diagnostics
+      .filter((d) => d.ruleId === "kanon/undefined-token")
+      .map((d) => d.fingerprint.split("::").at(-1))
+      .toSorted();
+    expect(undefTokens).toEqual([
+      "--also-undefined",
+      "--not-defined-anywhere",
+      "--popover-made-up",
+    ]);
+
+    // undefined-token fix targets src/styles/theme.css (primary token file), not globals.css
+    const popoverDiag = diagnostics.find((d) => d.fingerprint.endsWith("::--popover-made-up"));
+    expect(popoverDiag?.fix?.kind).toBe("define-token");
+    if (popoverDiag?.fix?.kind === "define-token") {
+      expect(popoverDiag.fix.file).toBe("src/styles/theme.css");
+      expect(popoverDiag.fix.candidates).toContain("--popover");
+    }
+
+    // `text-caption` flagged by kanon/undefined-utility
+    const undefUtils = diagnostics
+      .filter((d) => d.ruleId === "kanon/undefined-utility")
+      .map((d) => d.fingerprint.split("::").at(-1));
+    expect(undefUtils).toEqual(["text-caption"]);
+
+    // skeleton is imported by sidebar (which is used by page) -> 0 unused-primitive
+    expect(diagnostics.filter((d) => d.ruleId === "kanon/unused-primitive")).toEqual([]);
+    expect(inventory.primitives.find((p) => p.name === "skeleton")?.usageCount).toBe(1);
+
+    // hidden/file/color inputs skipped; only <button> reported with alias `@/components/ui/button`
+    const shadowDiags = diagnostics.filter((d) => d.ruleId === "kanon/shadow-ui");
+    expect(shadowDiags).toHaveLength(1);
+    expect(shadowDiags[0]?.fingerprint).toBe("kanon/shadow-ui::src/app/page.tsx::<button>");
+    expect(shadowDiags[0]?.fix?.kind).toBe("add-import-and-replace");
+    if (shadowDiags[0]?.fix?.kind === "add-import-and-replace") {
+      expect(shadowDiags[0].fix.import).toEqual({
+        source: "@/components/ui/button",
+        named: ["Button"],
+      });
+    }
+
+    // missing-reason ignore emits kanon/invalid-ignore on line 11
+    const invalidIgnore = diagnostics.find((d) => d.ruleId === "kanon/invalid-ignore");
+    expect(invalidIgnore?.line).toBe(11);
+    expect(invalidIgnore?.column).toBeGreaterThanOrEqual(1);
+
+    // every diagnostic and location has 1-based column >= 1
+    for (const d of diagnostics) {
+      expect(d.column).toBeGreaterThanOrEqual(1);
+      for (const loc of d.locations ?? []) {
+        expect(loc.column).toBeGreaterThanOrEqual(1);
+      }
+    }
+  });
+
+  it("handles Tailwind @theme resets, ChartConfig keys, next/font variables, shiki, non-component uiDir files, and negative cases", async () => {
+    const repo = createFixtureRepo({
+      "components.json": JSON.stringify({
+        tailwind: { css: "src/styles/globals.css" },
+        aliases: { ui: "@/components/ui" },
+      }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { paths: { "@/*": ["./src/*"] } },
+      }),
+      "src/styles/globals.css": [
+        '@import "tailwindcss";',
+        "@theme { --color-*: initial; --color-brand: #111; --color-primary: var(--primary); }",
+        ":root { --primary: #222; --chart-1: #333; }",
+        ".reset-hit { color: var(--color-blue-500); background: var(--color-blue-5000); }",
+        ".font-ok { font-family: var(--font-inter); }",
+        ".font-bad { font-family: var(--font-nonexistent); }",
+        ".shiki { color: var(--shiki-light); background: var(--shiki-dark); }",
+      ].join("\n"),
+      "src/lib/fonts.ts": [
+        "import { Inter } from 'next/font/google';",
+        "export const inter = Inter({ subsets: ['latin'], variable: '--font-inter' });",
+      ].join("\n"),
+      "src/components/ui/_registry.ts": "export const registry = [];\n",
+      "src/components/ui/chart.tsx": [
+        "export type ChartConfig = Record<string, { label?: string; color?: string }>;",
+        "export function ChartContainer(props: any) { return <div {...props} />; }",
+      ].join("\n"),
+      "src/components/ui/toggle-group.tsx": [
+        "export function ToggleGroup(props: any) { return <div {...props} />; }",
+        "export function ToggleGroupItem(props: any) { return <button {...props} />; }",
+      ].join("\n"),
+      "src/components/ui/button.tsx": "export function Button() { return <button />; }\n",
+      "src/components/ui/input.tsx": "export function Input() { return <input />; }\n",
+      "src/components/ui/unused-card.tsx": "export function UnusedCard() { return <div />; }\n",
+      "src/views/ChartView.tsx": [
+        "import { useState } from 'react';",
+        "import { ChartContainer, type ChartConfig } from '@/components/ui/chart';",
+        "import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';",
+        "import { Button } from '@/components/ui/button';",
+        "import { Input } from '@/components/ui/input';",
+        "const chartConfig = { desktop: { label: 'Desktop', color: 'var(--chart-1)' } } satisfies ChartConfig;",
+        "export function ChartView({ getInputProps }: { getInputProps: () => Record<string, unknown> }) {",
+        "  const [a] = useState(1); const [b] = useState(2); const [c] = useState(3);",
+        "  const [d] = useState(4); const [e] = useState(5);",
+        "  return (",
+        "    <div className='bg-primary text-brand'>",
+        "      <ChartContainer config={chartConfig}><div style={{ color: 'var(--color-desktop)', borderColor: 'var(--color-tablet)' }} /></ChartContainer>",
+        "      <input {...getInputProps()} />",
+        "      <button aria-pressed='true'>Tile</button>",
+        "      <ToggleGroup><ToggleGroupItem /></ToggleGroup><Button /><Input />{a}{b}{c}{d}{e}",
+        "    </div>",
+        "  );",
+        "}",
+      ].join("\n"),
+    });
+
+    const discovered = discoverProjectConfig(repo);
+    const { inventory, diagnostics } = await scanRepository(repo, discovered.config);
+
+    // Negative checks:
+    // - `--color-blue-500` flagged because `@theme { --color-*: initial; }` reset default colors
+    // - `--color-blue-5000` flagged (non-existent)
+    // - `--font-inter` passes, `--font-nonexistent` flagged
+    // - `--shiki-light` / `--shiki-dark` pass
+    // - `--color-desktop` passes (ChartConfig key), `--color-tablet` flagged (missing key)
+    const undefTokens = diagnostics
+      .filter((d) => d.ruleId === "kanon/undefined-token")
+      .map((d) => d.fingerprint.split("::").at(-1))
+      .toSorted();
+    expect(undefTokens).toEqual([
+      "--color-blue-500",
+      "--color-blue-5000",
+      "--color-tablet",
+      "--font-nonexistent",
+    ]);
+
+    // `_registry.ts` skipped as non-primitive; unused-card fix is kind="review" without "delete"
+    expect(inventory.primitives.map((p) => p.name)).not.toContain("_registry");
+    const unusedCard = diagnostics.find((d) => d.fingerprint.endsWith("::unused-card"));
+    expect(unusedCard?.fix?.kind).toBe("review");
+    expect(unusedCard?.fix?.summary.toLowerCase()).not.toContain("delete");
+
+    // `{...getInputProps()}` skipped; `<button aria-pressed>` suggests `<ToggleGroupItem>`
+    const shadowDiags = diagnostics.filter((d) => d.ruleId === "kanon/shadow-ui");
+    expect(shadowDiags.map((d) => d.fingerprint)).toEqual([
+      "kanon/shadow-ui::src/views/ChartView.tsx::<button>",
+    ]);
+    expect(shadowDiags[0]?.fix?.kind).toBe("add-import-and-replace");
+    if (shadowDiags[0]?.fix?.kind === "add-import-and-replace") {
+      expect(shadowDiags[0].fix.replacement).toBe("<ToggleGroupItem>");
+      expect(shadowDiags[0].fix.import).toEqual({
+        source: "@/components/ui/toggle-group",
+        named: ["ToggleGroupItem"],
+      });
+    }
+
+    // inspect --primary reports utility usages (`bg-primary`)
+    const primaryInfo = inspectTarget(inventory, diagnostics, "--primary", discovered.config);
+    expect(primaryInfo.kind).toBe("token");
+    if (primaryInfo.kind === "token") {
+      expect(primaryInfo.totalUtilityUsages).toBeGreaterThan(0);
+      expect(primaryInfo.utilityUsages?.utilities).toContain("bg-primary");
+    }
+
+    // state-soup uses strict `>` (5 useState hooks does not trigger threshold 5)
+    expect(diagnostics.filter((d) => d.ruleId === "kanon/state-soup")).toEqual([]);
   });
 });

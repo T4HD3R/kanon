@@ -21,6 +21,7 @@ export interface BaselineDiff {
 
 const COUNT_TRACKED_RULES = new Set([
   "kanon/undefined-token",
+  "kanon/undefined-utility",
   "kanon/repeated-arbitrary-value",
   "kanon/shadow-ui",
 ]);

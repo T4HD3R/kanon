@@ -1,3 +1,5 @@
+import type { SourceLocation } from "@kanon-ui/core";
+
 /**
  * Precomputes 0-based UTF-16 char start offsets for every 1-based line in a source string.
  * Matches both JS string/regex `match.index` and `oxc-parser` JS-binding AST spans.
@@ -16,18 +18,61 @@ export function buildLineIndex(source: string): number[] {
  * Converts a 0-based offset to a 1-based line number using binary search.
  */
 export function offsetToLine(lineStarts: readonly number[], offset: number): number {
+  return offsetToPosition(lineStarts, offset).line;
+}
+
+/**
+ * Converts a 0-based UTF-16 offset to 1-based `{ line, column }` coordinates.
+ */
+export function offsetToPosition(
+  lineStarts: readonly number[],
+  offset: number,
+): { line: number; column: number } {
+  const clamped = Math.max(0, offset);
   let low = 0;
   let high = lineStarts.length - 1;
   while (low <= high) {
     const mid = (low + high) >>> 1;
     const start = lineStarts[mid] ?? 0;
-    if (start <= offset) {
+    if (start <= clamped) {
       low = mid + 1;
     } else {
       high = mid - 1;
     }
   }
-  return Math.max(1, high + 1);
+  const lineIdx = Math.max(0, high);
+  const lineStart = lineStarts[lineIdx] ?? 0;
+  return {
+    line: lineIdx + 1,
+    column: Math.max(1, clamped - lineStart + 1),
+  };
+}
+
+/**
+ * Builds a 1-based SourceLocation (with column and optional endLine/endColumn) from offsets.
+ */
+export function spanToLocation(
+  file: string,
+  lineStarts: readonly number[],
+  startOffset: number,
+  endOffset?: number,
+): SourceLocation {
+  const start = offsetToPosition(lineStarts, startOffset);
+  if (endOffset !== undefined && endOffset > startOffset) {
+    const end = offsetToPosition(lineStarts, endOffset);
+    return {
+      file,
+      line: start.line,
+      column: start.column,
+      endLine: end.line,
+      endColumn: end.column,
+    };
+  }
+  return {
+    file,
+    line: start.line,
+    column: start.column,
+  };
 }
 
 /**

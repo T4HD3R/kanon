@@ -1,17 +1,29 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import type { PrimitiveRecord, ScannedFileRecord, TokenReferenceRecord } from "@kanon-ui/core";
+import type {
+  InvalidIgnoreRecord,
+  PrimitiveRecord,
+  RawTagHint,
+  RawTagOccurrence,
+  ScannedFileRecord,
+  SourceLocation,
+  TokenReferenceRecord,
+} from "@kanon-ui/core";
 import { parseSync, Visitor } from "oxc-parser";
 import { type PathAliasMapping, resolveAliasSpecifier } from "./config-discovery.js";
-import { type InlineIgnoreMap, isRuleIgnoredAtLine, parseInlineIgnores } from "./ignore.js";
+import { type InlineIgnoreMap, isRuleIgnoredAtLine, parseInlineIgnoresDetailed } from "./ignore.js";
 import {
   buildLineIndex,
   maskSpansPreservingLines,
   offsetToLine,
+  offsetToPosition,
+  spanToLocation,
   stripCommentsPreservingLines,
 } from "./line-index.js";
 
 const RAW_INTERACTIVE_TAGS = new Set(["button", "input", "select", "textarea", "table"]);
+const SKIPPED_INPUT_TYPES = new Set(["hidden", "file", "color", "range"]);
+const NON_PRIMITIVE_BASENAMES = new Set(["index", "utils", "types", "constants", "helpers"]);
 const ARBITRARY_TW_REGEX =
   /\b(?:[a-z0-9-]+:)*(?:text|p|px|py|pt|pb|pl|pr|m|mx|my|mt|mb|ml|mr|w|h|min-w|max-w|min-h|max-h|gap|rounded|bg|border|leading|tracking)-\[[^\]]+\]/g;
 // Matches all Tailwind v4 CSS-variable utility shorthands including spacing/sizing/type hints
@@ -112,28 +124,191 @@ function extractVariantsFromObject(optionsArg: unknown, variants: Set<string>): 
   }
 }
 
+function unwrapTsExpression(node: unknown): Record<string, unknown> | undefined {
+  let cursor = node as Record<string, unknown> | undefined;
+  while (
+    cursor &&
+    typeof cursor === "object" &&
+    (cursor["type"] === "TSAsExpression" ||
+      cursor["type"] === "TSSatisfiesExpression" ||
+      cursor["type"] === "TSNonNullExpression" ||
+      cursor["type"] === "ParenthesizedExpression")
+  ) {
+    cursor = cursor["expression"] as Record<string, unknown> | undefined;
+  }
+  return cursor;
+}
+
+function extractObjectLiteralKeys(node: unknown): string[] {
+  const unwrapped = unwrapTsExpression(node);
+  if (!unwrapped || unwrapped["type"] !== "ObjectExpression") {
+    return [];
+  }
+  const properties = unwrapped["properties"];
+  if (!Array.isArray(properties)) {
+    return [];
+  }
+  const keys: string[] = [];
+  for (const p of properties) {
+    const prop = p as Record<string, unknown>;
+    if (prop["type"] !== "Property" || prop["computed"] === true) {
+      continue;
+    }
+    const key = prop["key"] as { type?: string; name?: string; value?: unknown } | undefined;
+    if (key?.type === "Identifier" && typeof key.name === "string") {
+      keys.push(key.name);
+    } else if (key?.type === "Literal" && typeof key.value === "string" && key.value.length > 0) {
+      keys.push(key.value);
+    }
+  }
+  return keys;
+}
+
+function typeAnnotationReferencesName(node: unknown, targetName: string): boolean {
+  if (!node || typeof node !== "object") {
+    return false;
+  }
+  const ast = node as Record<string, unknown>;
+  if (ast["type"] === "TSTypeAnnotation") {
+    return typeAnnotationReferencesName(ast["typeAnnotation"], targetName);
+  }
+  if (ast["type"] === "TSTypeReference") {
+    const typeName = ast["typeName"] as { type?: string; name?: string } | undefined;
+    if (typeName?.type === "Identifier" && typeName.name === targetName) {
+      return true;
+    }
+  }
+  if (ast["type"] === "TSIntersectionType" || ast["type"] === "TSUnionType") {
+    const types = ast["types"];
+    if (Array.isArray(types)) {
+      return types.some((t) => typeAnnotationReferencesName(t, targetName));
+    }
+  }
+  return false;
+}
+
+function getJsxAttrStringValue(attr: Record<string, unknown>): string | undefined {
+  const val = attr["value"] as Record<string, unknown> | null | undefined;
+  if (!val) {
+    return undefined;
+  }
+  if (val["type"] === "Literal" && typeof val["value"] === "string") {
+    return val["value"];
+  }
+  if (val["type"] === "JSXExpressionContainer") {
+    const expr = unwrapTsExpression(val["expression"]);
+    if (expr?.["type"] === "Literal" && typeof expr["value"] === "string") {
+      return expr["value"];
+    }
+  }
+  return undefined;
+}
+
+function shouldSkipRawInput(attributes: ReadonlyArray<Record<string, unknown>>): boolean {
+  for (const attr of attributes) {
+    if (attr["type"] === "JSXSpreadAttribute") {
+      const arg = attr["argument"] as Record<string, unknown> | undefined;
+      if (arg?.["type"] === "CallExpression") {
+        const calleeName = getCalleeName(arg["callee"]);
+        if (calleeName === "getInputProps") {
+          return true;
+        }
+      }
+      continue;
+    }
+    if (attr["type"] === "JSXAttribute") {
+      const nameNode = attr["name"] as { type?: string; name?: string } | undefined;
+      if (nameNode?.type === "JSXIdentifier" && nameNode.name === "type") {
+        const val = getJsxAttrStringValue(attr)?.toLowerCase();
+        if (val && SKIPPED_INPUT_TYPES.has(val)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function inferButtonHint(attributes: ReadonlyArray<Record<string, unknown>>): RawTagHint {
+  let hasToggleAttr = false;
+  for (const attr of attributes) {
+    if (attr["type"] !== "JSXAttribute") {
+      continue;
+    }
+    const nameNode = attr["name"] as { type?: string; name?: string } | undefined;
+    if (nameNode?.type !== "JSXIdentifier") {
+      continue;
+    }
+    const name = nameNode.name;
+    if (name === "role") {
+      const roleVal = getJsxAttrStringValue(attr)?.toLowerCase();
+      if (roleVal === "tab") {
+        return "tab";
+      }
+      if (roleVal === "radio") {
+        return "radio";
+      }
+    }
+    if (
+      name === "aria-pressed" ||
+      name === "aria-selected" ||
+      name === "data-active" ||
+      name === "data-state"
+    ) {
+      hasToggleAttr = true;
+    }
+  }
+  return hasToggleAttr ? "toggle" : "button";
+}
+
+function collectCssSelfDeclarationsFromText(text: string, out: Set<string>): void {
+  for (const match of text.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
+    if (match[1]) {
+      out.add(match[1]);
+    }
+  }
+}
+
 function extractPrimitiveMeta(
   sourceText: string,
   filename: string,
   lineStarts: readonly number[],
 ): {
   exports: string[];
+  valuePascalExports: string[];
   variants: string[];
   firstExportLine: number;
+  firstExportColumn: number;
   cleanedSource: string;
 } {
   const parsed = parseSync(filename, sourceText);
   const exports = new Set<string>();
+  const valuePascalExports = new Set<string>();
   const variants = new Set<string>();
   let firstExportLine = 1;
+  let firstExportColumn = 1;
+  let foundExport = false;
 
   for (const exp of parsed.module.staticExports) {
-    if (firstExportLine === 1) {
-      firstExportLine = offsetToLine(lineStarts, exp.start);
+    if (!foundExport) {
+      const pos = offsetToPosition(lineStarts, exp.start);
+      firstExportLine = pos.line;
+      firstExportColumn = pos.column;
+      foundExport = true;
     }
     for (const entry of exp.entries) {
-      if (entry.exportName.name) {
-        exports.add(entry.exportName.name);
+      const name = entry.exportName.name;
+      if (name) {
+        exports.add(name);
+        if (!entry.isType && /^[A-Z][a-zA-Z0-9]*$/.test(name)) {
+          valuePascalExports.add(name);
+        }
+      } else if (entry.exportName.kind === "Default" && !entry.isType) {
+        const localName = entry.localName.name;
+        if (localName && /^[A-Z][a-zA-Z0-9]*$/.test(localName)) {
+          exports.add(localName);
+          valuePascalExports.add(localName);
+        }
       }
     }
   }
@@ -155,48 +330,117 @@ function extractPrimitiveMeta(
 
   return {
     exports: [...exports].toSorted(),
+    valuePascalExports: [...valuePascalExports].toSorted(),
     variants: [...variants].toSorted(),
     firstExportLine,
+    firstExportColumn,
     cleanedSource: maskSpansPreservingLines(sourceText, parsed.comments),
   };
 }
 
 export interface PrimitiveScanResult {
-  record: PrimitiveRecord;
+  /** Undefined when a file in `uiDir` is not an exported UI component (e.g. `_registry.ts`, `utils.ts`). */
+  record?: PrimitiveRecord;
+  absPath: string;
   definedInlineTokens: string[];
   tokenReferences: TokenReferenceRecord[];
+  invalidIgnores: InvalidIgnoreRecord[];
 }
 
 /**
- * Scans a UI primitive file (e.g. src/components/ui/button.tsx) using oxc-parser,
- * extracting exports, `cva`/`tv` variants, inline custom property definitions, and token references.
+ * Scans a file in `uiDir` using oxc-parser, extracting exports, `cva`/`tv` variants,
+ * inline custom property definitions, and token references. Skips non-component files (`_*`, helpers).
  */
 export function scanPrimitiveFile(rootDir: string, absPath: string): PrimitiveScanResult {
   const source = readFileSync(absPath, "utf8");
-  const ignores = parseInlineIgnores(source);
+  const { ignores, invalid } = parseInlineIgnoresDetailed(source);
   const lineStarts = buildLineIndex(source);
   const relPath = normalizeRelPath(rootDir, absPath);
   const name = path.basename(absPath, path.extname(absPath));
-  const { exports, variants, firstExportLine, cleanedSource } = extractPrimitiveMeta(
-    source,
-    absPath,
-    lineStarts,
-  );
+  const {
+    exports,
+    valuePascalExports,
+    variants,
+    firstExportLine,
+    firstExportColumn,
+    cleanedSource,
+  } = extractPrimitiveMeta(source, absPath, lineStarts);
   const definedInlineTokens = extractInlineTokenAssignments(cleanedSource);
-  const tokenReferences = extractSourceTokenReferences(cleanedSource, relPath, lineStarts, ignores);
+  const tokenReferences = extractSourceTokenReferences(
+    cleanedSource,
+    relPath,
+    lineStarts,
+    ignores,
+    new Set(),
+  );
+  const invalidIgnores: InvalidIgnoreRecord[] = invalid.map((inv) => ({
+    file: relPath,
+    line: inv.line,
+    column: inv.column,
+    endLine: inv.line,
+    endColumn: inv.endColumn,
+    directive: inv.directive,
+    reason: inv.reason,
+  }));
+
+  const isSkippedName = name.startsWith("_") || NON_PRIMITIVE_BASENAMES.has(name.toLowerCase());
+  const hasComponentExport = valuePascalExports.length > 0;
+  if (isSkippedName || !hasComponentExport) {
+    return {
+      absPath,
+      definedInlineTokens,
+      tokenReferences,
+      invalidIgnores,
+    };
+  }
 
   return {
+    absPath,
     record: {
       name,
       file: relPath,
       line: firstExportLine,
+      column: firstExportColumn,
       exports,
       variants,
       usageCount: 0,
     },
     definedInlineTokens,
     tokenReferences,
+    invalidIgnores,
   };
+}
+
+/**
+ * Scans a UI primitive file solely for its runtime imports/re-exports of sibling primitives
+ * so inter-primitive dependencies (e.g. `sidebar` -> `skeleton`) are tracked in the usage graph.
+ */
+export function scanPrimitiveInternalImports(absPath: string, ctx: UiImportContext): string[] {
+  const source = readFileSync(absPath, "utf8");
+  const parsed = parseSync(absPath, source);
+  const uiImports = new Set<string>();
+  const selfName = path.basename(absPath, path.extname(absPath));
+
+  for (const imp of parsed.module.staticImports) {
+    const { names, allTypeOnly } = collectRuntimeImportNames(imp.entries);
+    if (allTypeOnly) {
+      continue;
+    }
+    for (const prim of resolveUiPrimitivesFromImport(
+      imp.moduleRequest.value,
+      names,
+      absPath,
+      ctx,
+    )) {
+      if (prim !== selfName) {
+        uiImports.add(prim);
+      }
+    }
+  }
+  recordReExportedUiPrimitives(parsed, absPath, ctx, uiImports);
+  uiImports.delete(selfName);
+
+  return [...uiImports].toSorted();
 }
 
 export interface UiImportContext {
@@ -213,6 +457,11 @@ export interface UiImportContext {
 interface LocatedMatch {
   value: string;
   line: number;
+  column: number;
+  endLine: number;
+  endColumn: number;
+  ignoredShadowUi?: boolean;
+  ignoredUndefinedUtility?: boolean;
 }
 
 export interface FileScanContribution {
@@ -221,6 +470,8 @@ export interface FileScanContribution {
   classTokens: LocatedMatch[];
   tokenReferences: TokenReferenceRecord[];
   definedInlineTokens: string[];
+  fileDefinedTokens: string[];
+  invalidIgnores: InvalidIgnoreRecord[];
   ignoredGodView: boolean;
   ignoredStateSoup: boolean;
 }
@@ -262,39 +513,100 @@ function extractSourceTokenReferences(
   relPath: string,
   lineStarts: readonly number[],
   ignores: InlineIgnoreMap,
+  cssSelfDeclaredInStrings: ReadonlySet<string>,
 ): TokenReferenceRecord[] {
-  const byToken = new Map<string, number[]>();
+  const byToken = new Map<string, SourceLocation[]>();
+  const seenOffsets = new Set<string>();
 
-  const pushRef = (token: string, offset: number) => {
-    const line = offsetToLine(lineStarts, offset);
-    if (isRuleIgnoredAtLine(ignores, line, "kanon/undefined-token")) {
+  const pushRef = (token: string, startOffset: number, endOffset: number) => {
+    if (cssSelfDeclaredInStrings.has(token)) {
       return;
     }
+    const loc = spanToLocation(relPath, lineStarts, startOffset, endOffset);
+    if (isRuleIgnoredAtLine(ignores, loc.line, "kanon/undefined-token")) {
+      return;
+    }
+    const dedupeKey = `${token}:${startOffset}`;
+    if (seenOffsets.has(dedupeKey)) {
+      return;
+    }
+    seenOffsets.add(dedupeKey);
     const list = byToken.get(token) ?? [];
-    list.push(line);
+    list.push(loc);
     byToken.set(token, list);
   };
 
   for (const match of cleanedSource.matchAll(/\bvar\(\s*(--[a-zA-Z0-9_-]+)\s*\)/g)) {
-    if (match[1]) {
-      pushRef(match[1], match.index ?? 0);
+    const token = match[1];
+    if (token) {
+      const start = match.index ?? 0;
+      pushRef(token, start, start + match[0].length);
     }
   }
   for (const match of cleanedSource.matchAll(TW_V4_VAR_SHORTHAND_REGEX)) {
-    if (match[1]) {
-      pushRef(match[1], match.index ?? 0);
+    const token = match[1];
+    if (token) {
+      const start = match.index ?? 0;
+      pushRef(token, start, start + match[0].length);
     }
   }
 
   return [...byToken.entries()]
-    .map(([token, lines]) => ({
-      token,
-      file: relPath,
-      line: lines[0] ?? 1,
-      lines,
-      count: lines.length,
-    }))
+    .map(([token, locations]) => {
+      const first = locations[0];
+      const rec: TokenReferenceRecord = {
+        token,
+        file: relPath,
+        line: first?.line ?? 1,
+        lines: locations.map((l) => l.line),
+        locations,
+        count: locations.length,
+      };
+      if (first?.column !== undefined) rec.column = first.column;
+      if (first?.endLine !== undefined) rec.endLine = first.endLine;
+      if (first?.endColumn !== undefined) rec.endColumn = first.endColumn;
+      return rec;
+    })
     .toSorted((a, b) => a.line - b.line || a.token.localeCompare(b.token));
+}
+
+function pushClassTokensFromString(
+  raw: string,
+  baseOffset: number,
+  lineStarts: readonly number[],
+  ignores: InlineIgnoreMap,
+  seenKeys: Set<string>,
+  out: LocatedMatch[],
+): void {
+  const tokenRegex = /\S+/g;
+  for (const match of raw.matchAll(tokenRegex)) {
+    const part = match[0];
+    if (part.length === 0 || part.includes("${")) {
+      continue;
+    }
+    const startOffset = baseOffset + (match.index ?? 0);
+    const endOffset = startOffset + part.length;
+    const dedupeKey = `${startOffset}:${part}`;
+    if (seenKeys.has(dedupeKey)) {
+      continue;
+    }
+    seenKeys.add(dedupeKey);
+    const startPos = offsetToPosition(lineStarts, startOffset);
+    const endPos = offsetToPosition(lineStarts, endOffset);
+    out.push({
+      value: part,
+      line: startPos.line,
+      column: startPos.column,
+      endLine: endPos.line,
+      endColumn: endPos.column,
+      ignoredShadowUi: isRuleIgnoredAtLine(ignores, startPos.line, "kanon/shadow-ui"),
+      ignoredUndefinedUtility: isRuleIgnoredAtLine(
+        ignores,
+        startPos.line,
+        "kanon/undefined-utility",
+      ),
+    });
+  }
 }
 
 function extractClassTokensFromMarkup(
@@ -302,20 +614,16 @@ function extractClassTokensFromMarkup(
   baseOffset: number,
   lineStarts: readonly number[],
   ignores: InlineIgnoreMap,
+  seenKeys: Set<string>,
 ): LocatedMatch[] {
   const tokens: LocatedMatch[] = [];
   const attrRegex = /\bclass(?:Name)?\s*=\s*(?:"([^"]*)"|'([^']*)'|\{`([^`]*)`\})/g;
   for (const match of markup.matchAll(attrRegex)) {
     const raw = match[1] ?? match[2] ?? match[3] ?? "";
-    const line = offsetToLine(lineStarts, baseOffset + (match.index ?? 0));
-    if (isRuleIgnoredAtLine(ignores, line, "kanon/shadow-ui")) {
-      continue;
-    }
-    for (const part of raw.split(/\s+/)) {
-      if (part.length > 0 && !part.includes("${")) {
-        tokens.push({ value: part, line });
-      }
-    }
+    const fullMatch = match[0];
+    const valueIdx = fullMatch.indexOf(raw);
+    const contentOffset = baseOffset + (match.index ?? 0) + Math.max(0, valueIdx);
+    pushClassTokensFromString(raw, contentOffset, lineStarts, ignores, seenKeys, tokens);
   }
   return tokens;
 }
@@ -353,26 +661,8 @@ function collectClassTokensFromAstNode(
   const type = ast["type"];
   const start = typeof ast["start"] === "number" ? ast["start"] : 0;
 
-  const emitString = (raw: string, offset: number) => {
-    const line = offsetToLine(utf8LineStarts, offset);
-    if (isRuleIgnoredAtLine(ignores, line, "kanon/shadow-ui")) {
-      return;
-    }
-    for (const part of raw.split(/\s+/)) {
-      if (part.length === 0) {
-        continue;
-      }
-      const dedupeKey = `${offset}:${part}`;
-      if (seenKeys.has(dedupeKey)) {
-        continue;
-      }
-      seenKeys.add(dedupeKey);
-      out.push({ value: part, line });
-    }
-  };
-
   if (type === "Literal" && typeof ast["value"] === "string") {
-    emitString(ast["value"], start);
+    pushClassTokensFromString(ast["value"], start + 1, utf8LineStarts, ignores, seenKeys, out);
     return;
   }
 
@@ -394,7 +684,14 @@ function collectClassTokensFromAstNode(
       for (const q of quasis) {
         const quasi = q as { start?: number; value?: { raw?: string } };
         if (typeof quasi.value?.raw === "string") {
-          emitString(quasi.value.raw, quasi.start ?? start);
+          pushClassTokensFromString(
+            quasi.value.raw,
+            quasi.start ?? start,
+            utf8LineStarts,
+            ignores,
+            seenKeys,
+            out,
+          );
         }
       }
     }
@@ -530,13 +827,27 @@ function collectClassTokensFromAstNode(
           | { type?: string; value?: unknown; name?: string; start?: number }
           | undefined;
         if (key?.type === "Literal" && typeof key.value === "string") {
-          emitString(key.value, key.start ?? start);
+          pushClassTokensFromString(
+            key.value,
+            (key.start ?? start) + 1,
+            utf8LineStarts,
+            ignores,
+            seenKeys,
+            out,
+          );
         } else if (
           key?.type === "Identifier" &&
           typeof key.name === "string" &&
           !prop["computed"]
         ) {
-          emitString(key.name, key.start ?? start);
+          pushClassTokensFromString(
+            key.name,
+            key.start ?? start,
+            utf8LineStarts,
+            ignores,
+            seenKeys,
+            out,
+          );
         }
       } else {
         collectClassTokensFromAstNode(prop["value"], utf8LineStarts, ignores, seenKeys, out, false);
@@ -597,9 +908,10 @@ function unwrapReactComponentFn(node: unknown): Record<string, unknown> | undefi
 function countUseStatesInFunctionBody(
   bodyNode: unknown,
   utf8LineStarts: readonly number[],
-): { count: number; firstLine: number | undefined } {
+): { count: number; firstLine: number | undefined; firstColumn: number | undefined } {
   let count = 0;
   let firstLine: number | undefined;
+  let firstColumn: number | undefined;
 
   const walk = (node: unknown): void => {
     if (!node || typeof node !== "object") {
@@ -624,7 +936,9 @@ function countUseStatesInFunctionBody(
     if (type === "CallExpression" && getCalleeName(ast["callee"]) === "useState") {
       count += 1;
       if (firstLine === undefined && typeof ast["start"] === "number") {
-        firstLine = offsetToLine(utf8LineStarts, ast["start"]);
+        const pos = offsetToPosition(utf8LineStarts, ast["start"]);
+        firstLine = pos.line;
+        firstColumn = pos.column;
       }
     }
     for (const [key, val] of Object.entries(ast)) {
@@ -638,7 +952,7 @@ function countUseStatesInFunctionBody(
   };
 
   walk(bodyNode);
-  return { count, firstLine };
+  return { count, firstLine, firstColumn };
 }
 
 function isPascalCaseName(name: string | undefined): boolean {
@@ -654,7 +968,7 @@ function measurePerComponentUseState(
   program: unknown,
   utf8LineStarts: readonly number[],
   ignores: InlineIgnoreMap,
-): { maxCount: number; firstLine?: number; ignored: boolean } {
+): { maxCount: number; firstLine?: number; firstColumn?: number; ignored: boolean } {
   const prog = program as { body?: Array<Record<string, unknown>> };
   if (!Array.isArray(prog.body)) {
     return { maxCount: 0, ignored: false };
@@ -709,11 +1023,16 @@ function measurePerComponentUseState(
 
   let activeBestCount = 0;
   let activeBestFirstLine: number | undefined;
+  let activeBestFirstColumn: number | undefined;
   let ignoredBestCount = 0;
   let ignoredBestFirstLine: number | undefined;
+  let ignoredBestFirstColumn: number | undefined;
 
   for (const comp of components) {
-    const { count, firstLine } = countUseStatesInFunctionBody(comp.fn["body"], utf8LineStarts);
+    const { count, firstLine, firstColumn } = countUseStatesInFunctionBody(
+      comp.fn["body"],
+      utf8LineStarts,
+    );
     if (count === 0) {
       continue;
     }
@@ -724,19 +1043,20 @@ function measurePerComponentUseState(
       if (count > ignoredBestCount) {
         ignoredBestCount = count;
         ignoredBestFirstLine = firstLine;
+        ignoredBestFirstColumn = firstColumn;
       }
     } else if (count > activeBestCount) {
       activeBestCount = count;
       activeBestFirstLine = firstLine;
+      activeBestFirstColumn = firstColumn;
     }
   }
 
-  // Always prefer an un-ignored component over an ignored one so suppressing one component
-  // never silences another component in the same file.
   if (activeBestCount > 0) {
     return {
       maxCount: activeBestCount,
       ...(activeBestFirstLine !== undefined ? { firstLine: activeBestFirstLine } : {}),
+      ...(activeBestFirstColumn !== undefined ? { firstColumn: activeBestFirstColumn } : {}),
       ignored: false,
     };
   }
@@ -744,6 +1064,7 @@ function measurePerComponentUseState(
   return {
     maxCount: ignoredBestCount,
     ...(ignoredBestFirstLine !== undefined ? { firstLine: ignoredBestFirstLine } : {}),
+    ...(ignoredBestFirstColumn !== undefined ? { firstColumn: ignoredBestFirstColumn } : {}),
     ignored: ignoredBestCount > 0,
   };
 }
@@ -949,7 +1270,7 @@ function recordReExportedUiPrimitives(
  */
 export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanContribution {
   const source = readFileSync(absPath, "utf8");
-  const ignores = parseInlineIgnores(source);
+  const { ignores, invalid } = parseInlineIgnoresDetailed(source);
   const lineStarts = buildLineIndex(source);
   const relPath = normalizeRelPath(ctx.rootDir, absPath);
   const lines = source.length === 0 ? 0 : lineStarts.length;
@@ -959,26 +1280,38 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
   const uiImports = new Set<string>();
   const rawInteractiveTags: Record<string, number> = {};
   const rawInteractiveTagLines: Record<string, number[]> = {};
+  const rawInteractiveTagLocations: Record<string, RawTagOccurrence[]> = {};
   let useStateCount = 0;
   let firstUseStateLine: number | undefined;
+  let firstUseStateColumn: number | undefined;
   let ignoredStateSoup = false;
   let inlineStyleCount = 0;
   const classTokens: LocatedMatch[] = [];
   const seenClassKeys = new Set<string>();
+  const extraDefinedInlineTokens = new Set<string>();
+  const fileDefinedTokens = new Set<string>();
+  const cssSelfDeclaredInStrings = new Set<string>();
   let cleanedForArb: string;
 
-  const recordRawTag = (tag: string, offset: number) => {
+  const recordRawTag = (tag: string, startOffset: number, endOffset: number, hint?: RawTagHint) => {
     if (!RAW_INTERACTIVE_TAGS.has(tag)) {
       return;
     }
-    const line = offsetToLine(lineStarts, offset);
-    if (isRuleIgnoredAtLine(ignores, line, "kanon/shadow-ui")) {
+    const loc = spanToLocation(relPath, lineStarts, startOffset, endOffset);
+    if (isRuleIgnoredAtLine(ignores, loc.line, "kanon/shadow-ui")) {
       return;
     }
     rawInteractiveTags[tag] = (rawInteractiveTags[tag] ?? 0) + 1;
     const list = rawInteractiveTagLines[tag] ?? [];
-    list.push(line);
+    list.push(loc.line);
     rawInteractiveTagLines[tag] = list;
+
+    const occList = rawInteractiveTagLocations[tag] ?? [];
+    occList.push({
+      ...loc,
+      ...(hint ? { hint } : {}),
+    });
+    rawInteractiveTagLocations[tag] = occList;
   };
 
   if (isAstro) {
@@ -1011,29 +1344,68 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
     const cleanedTemplate = stripHtmlCommentsPreservingLines(
       stripCommentsPreservingLines(template, false),
     );
-    for (const match of cleanedTemplate.matchAll(/<(button|input|select|textarea|table)\b/g)) {
-      if (match[1]) {
-        recordRawTag(match[1], templateOffset + (match.index ?? 0));
+    for (const match of cleanedTemplate.matchAll(
+      /<(button|input|select|textarea|table)\b([^>]*)>/g,
+    )) {
+      const tag = match[1];
+      const attrText = match[2] ?? "";
+      if (!tag) {
+        continue;
       }
+      if (tag === "input") {
+        const typeMatch = /\btype\s*=\s*["']([^"']+)["']/i.exec(attrText);
+        if (typeMatch?.[1] && SKIPPED_INPUT_TYPES.has(typeMatch[1].toLowerCase())) {
+          continue;
+        }
+      }
+      const startOffset = templateOffset + (match.index ?? 0);
+      recordRawTag(tag, startOffset, startOffset + match[0].length);
     }
     inlineStyleCount = [...cleanedTemplate.matchAll(/\bstyle\s*=\s*["'{]/g)].length;
     classTokens.push(
-      ...extractClassTokensFromMarkup(cleanedTemplate, templateOffset, lineStarts, ignores),
+      ...extractClassTokensFromMarkup(
+        cleanedTemplate,
+        templateOffset,
+        lineStarts,
+        ignores,
+        seenClassKeys,
+      ),
     );
     cleanedForArb = `${cleanedFrontmatter}${cleanedTemplate}`;
   } else {
     const parsed = parseSync(absPath, source);
+    const chartContainerNames = new Set<string>(["ChartContainer"]);
+    const chartConfigTypeNames = new Set<string>(["ChartConfig"]);
+
     for (const imp of parsed.module.staticImports) {
+      const spec = imp.moduleRequest.value;
       const { names, allTypeOnly } = collectRuntimeImportNames(imp.entries);
+
+      if (/^geist\/font(?:\/|$)/.test(spec)) {
+        for (const entry of imp.entries) {
+          if (entry.importName.name === "GeistSans") {
+            extraDefinedInlineTokens.add("--font-geist-sans");
+          } else if (entry.importName.name === "GeistMono") {
+            extraDefinedInlineTokens.add("--font-geist-mono");
+          }
+        }
+      }
+
+      if (/(?:^|\/)chart(?:\.[tj]sx?)?$/.test(spec) || names.includes("ChartContainer")) {
+        for (const entry of imp.entries) {
+          if (entry.importName.name === "ChartContainer" && entry.localName.value) {
+            chartContainerNames.add(entry.localName.value);
+          }
+          if (entry.importName.name === "ChartConfig" && entry.localName.value) {
+            chartConfigTypeNames.add(entry.localName.value);
+          }
+        }
+      }
+
       if (allTypeOnly) {
         continue;
       }
-      for (const prim of resolveUiPrimitivesFromImport(
-        imp.moduleRequest.value,
-        names,
-        absPath,
-        ctx,
-      )) {
+      for (const prim of resolveUiPrimitivesFromImport(spec, names, absPath, ctx)) {
         uiImports.add(prim);
       }
     }
@@ -1043,10 +1415,61 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
       const stateStats = measurePerComponentUseState(parsed.program, lineStarts, ignores);
       useStateCount = stateStats.maxCount;
       firstUseStateLine = stateStats.firstLine;
+      firstUseStateColumn = stateStats.firstColumn;
       ignoredStateSoup = stateStats.ignored;
     }
 
+    const localObjectKeys = new Map<string, string[]>();
+    const pendingChartConfigIds = new Set<string>();
+
+    const registerChartKeys = (keys: readonly string[]) => {
+      for (const k of keys) {
+        if (/^[a-zA-Z0-9_-]+$/.test(k)) {
+          fileDefinedTokens.add(`--color-${k}`);
+        }
+      }
+    };
+
     const visitor = new Visitor({
+      VariableDeclarator(node) {
+        const id = node.id as unknown as Record<string, unknown>;
+        const init = node.init as unknown as Record<string, unknown> | null;
+        if (!init) {
+          return;
+        }
+        const objKeys = extractObjectLiteralKeys(init);
+        if (id["type"] === "Identifier" && typeof id["name"] === "string" && objKeys.length > 0) {
+          localObjectKeys.set(id["name"], objKeys);
+        }
+
+        const hasChartAnnotation = [...chartConfigTypeNames].some((name) =>
+          typeAnnotationReferencesName(id["typeAnnotation"], name),
+        );
+        const hasChartSatisfies =
+          (init["type"] === "TSSatisfiesExpression" || init["type"] === "TSAsExpression") &&
+          [...chartConfigTypeNames].some((name) =>
+            typeAnnotationReferencesName(init["typeAnnotation"], name),
+          );
+        if (hasChartAnnotation || hasChartSatisfies) {
+          registerChartKeys(objKeys);
+        }
+      },
+      TemplateLiteral(node) {
+        const rawText = node.quasis.map((q) => q.value.raw).join(" ");
+        if (rawText.includes("--") && rawText.includes(":")) {
+          collectCssSelfDeclarationsFromText(rawText, cssSelfDeclaredInStrings);
+        }
+      },
+      Literal(node) {
+        if (
+          typeof node.value === "string" &&
+          node.value.includes("var(") &&
+          node.value.includes("--") &&
+          node.value.includes(":")
+        ) {
+          collectCssSelfDeclarationsFromText(node.value, cssSelfDeclaredInStrings);
+        }
+      },
       CallExpression(node) {
         const calleeName = getCalleeName(node.callee);
         if (
@@ -1064,8 +1487,38 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
         }
       },
       JSXOpeningElement(node) {
+        const rawAttrs = node.attributes as unknown as Array<Record<string, unknown>>;
         if (node.name.type === "JSXIdentifier") {
-          recordRawTag(node.name.name, node.start);
+          const tagName = node.name.name;
+          if (RAW_INTERACTIVE_TAGS.has(tagName)) {
+            if (tagName === "input" && shouldSkipRawInput(rawAttrs)) {
+              // Intentional non-stylable native input (hidden/file/color/range or dropzone spread)
+            } else {
+              const hint = tagName === "button" ? inferButtonHint(rawAttrs) : undefined;
+              recordRawTag(tagName, node.start, node.end, hint);
+            }
+          }
+
+          if (chartContainerNames.has(tagName)) {
+            for (const attr of rawAttrs) {
+              if (attr["type"] !== "JSXAttribute") {
+                continue;
+              }
+              const attrName = attr["name"] as { type?: string; name?: string } | undefined;
+              if (attrName?.type !== "JSXIdentifier" || attrName.name !== "config") {
+                continue;
+              }
+              const val = attr["value"] as Record<string, unknown> | null | undefined;
+              if (val?.["type"] === "JSXExpressionContainer") {
+                const expr = unwrapTsExpression(val["expression"]);
+                if (expr?.["type"] === "ObjectExpression") {
+                  registerChartKeys(extractObjectLiteralKeys(expr));
+                } else if (expr?.["type"] === "Identifier" && typeof expr["name"] === "string") {
+                  pendingChartConfigIds.add(expr["name"]);
+                }
+              }
+            }
+          }
         }
         for (const attr of node.attributes) {
           if (attr.type !== "JSXAttribute" || attr.name.type !== "JSXIdentifier") {
@@ -1087,21 +1540,61 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
       },
     });
     visitor.visit(parsed.program);
+
+    for (const cfgId of pendingChartConfigIds) {
+      const keys = localObjectKeys.get(cfgId);
+      if (keys) {
+        registerChartKeys(keys);
+      }
+    }
+
     // Use oxc-parser's exact comment spans so JSX apostrophes and JS regex literals never break masking
     cleanedForArb = maskSpansPreservingLines(source, parsed.comments);
   }
 
   const arbitraryValues: LocatedMatch[] = [];
   for (const match of cleanedForArb.matchAll(ARBITRARY_TW_REGEX)) {
-    const line = offsetToLine(lineStarts, match.index ?? 0);
-    if (isRuleIgnoredAtLine(ignores, line, "kanon/repeated-arbitrary-value")) {
+    const startOffset = match.index ?? 0;
+    const endOffset = startOffset + match[0].length;
+    const startPos = offsetToPosition(lineStarts, startOffset);
+    if (isRuleIgnoredAtLine(ignores, startPos.line, "kanon/repeated-arbitrary-value")) {
       continue;
     }
+    const endPos = offsetToPosition(lineStarts, endOffset);
     arbitraryValues.push({
       value: match[0],
-      line,
+      line: startPos.line,
+      column: startPos.column,
+      endLine: endPos.line,
+      endColumn: endPos.column,
     });
   }
+
+  const invalidIgnores: InvalidIgnoreRecord[] = invalid.map((inv) => ({
+    file: relPath,
+    line: inv.line,
+    column: inv.column,
+    endLine: inv.line,
+    endColumn: inv.endColumn,
+    directive: inv.directive,
+    reason: inv.reason,
+  }));
+
+  const rawTokenRefs = extractSourceTokenReferences(
+    cleanedForArb,
+    relPath,
+    lineStarts,
+    ignores,
+    cssSelfDeclaredInStrings,
+  );
+  const tokenReferences =
+    fileDefinedTokens.size > 0
+      ? rawTokenRefs.filter((ref) => !fileDefinedTokens.has(ref.token))
+      : rawTokenRefs;
+
+  const definedInlineTokens = [
+    ...new Set([...extractInlineTokenAssignments(cleanedForArb), ...extraDefinedInlineTokens]),
+  ];
 
   return {
     record: {
@@ -1110,14 +1603,18 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
       uiImports: [...uiImports].toSorted(),
       rawInteractiveTags,
       rawInteractiveTagLines,
+      ...(Object.keys(rawInteractiveTagLocations).length > 0 ? { rawInteractiveTagLocations } : {}),
       useStateCount,
       ...(firstUseStateLine !== undefined ? { firstUseStateLine } : {}),
+      ...(firstUseStateColumn !== undefined ? { firstUseStateColumn } : {}),
       inlineStyleCount,
     },
     arbitraryValues,
     classTokens,
-    tokenReferences: extractSourceTokenReferences(cleanedForArb, relPath, lineStarts, ignores),
-    definedInlineTokens: extractInlineTokenAssignments(cleanedForArb),
+    tokenReferences,
+    definedInlineTokens,
+    fileDefinedTokens: [...fileDefinedTokens],
+    invalidIgnores,
     ignoredGodView: isGodViewIgnoredInHeader(source, ignores),
     ignoredStateSoup,
   };

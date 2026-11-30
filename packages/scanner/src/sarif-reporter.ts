@@ -16,6 +16,13 @@ export interface SarifRenderOptions {
   repoRoot?: string;
 }
 
+interface SarifRegion {
+  startLine: number;
+  startColumn?: number;
+  endLine?: number;
+  endColumn?: number;
+}
+
 export interface SarifLog {
   $schema: string;
   version: "2.1.0";
@@ -41,19 +48,20 @@ export interface SarifLog {
       locations: Array<{
         physicalLocation: {
           artifactLocation: { uri: string };
-          region: { startLine: number; startColumn?: number };
+          region: SarifRegion;
         };
       }>;
       relatedLocations?: Array<{
         id: number;
         physicalLocation: {
           artifactLocation: { uri: string };
-          region: { startLine: number; startColumn?: number };
+          region: SarifRegion;
         };
         message: { text: string };
       }>;
       properties?: {
         fix?: Diagnostic["fix"];
+        regression?: Diagnostic["regression"];
       };
     }>;
   }>;
@@ -63,17 +71,34 @@ const RULE_DESCRIPTIONS: Record<string, string> = {
   "kanon/token-drift":
     "Design document token definitions are out of sync with CSS source of truth.",
   "kanon/undefined-token": "Referenced CSS custom property is not defined in the design system.",
+  "kanon/undefined-utility":
+    "Tailwind v4 theme utility references a custom property not defined in @theme.",
   "kanon/missing-css-entry":
     "Configured CSS token entry file could not be found on disk, preventing token verification.",
   "kanon/broken-asset": "An asset declared in .kanon/assets.json is missing on disk.",
-  "kanon/unused-primitive": "Installed UI primitive is unused in application code.",
+  "kanon/unused-primitive": "Installed UI primitive has no reachable imports in application code.",
   "kanon/shadow-ui": "Custom CSS classes or raw HTML tags bypass an installed UI primitive.",
   "kanon/repeated-arbitrary-value":
     "Repeated arbitrary Tailwind utility should be promoted to a semantic token.",
+  "kanon/invalid-ignore": "Inline kanon-ignore directive is missing a mandatory reason after `--`.",
   "kanon/god-view": "UI component or view file exceeds the recommended line budget.",
   "kanon/state-soup":
     "Component declares many independent useState hooks without explicit state modeling.",
 };
+
+function buildRegion(loc: {
+  line: number;
+  column?: number | undefined;
+  endLine?: number | undefined;
+  endColumn?: number | undefined;
+}): SarifRegion {
+  return {
+    startLine: loc.line,
+    startColumn: loc.column ?? 1,
+    ...(loc.endLine !== undefined ? { endLine: loc.endLine } : {}),
+    ...(loc.endColumn !== undefined ? { endColumn: loc.endColumn } : {}),
+  };
+}
 
 function normalizeSarifUri(file: string, reportRoot: string, repoRoot?: string): string {
   const norm = file.replace(/\\/g, "/");
@@ -118,7 +143,7 @@ export function renderSarifReport(report: CheckReport, options?: SarifRenderOpti
           const primaryLocation = {
             physicalLocation: {
               artifactLocation: { uri: primaryUri },
-              region: { startLine: d.line },
+              region: buildRegion(d),
             },
           };
 
@@ -130,15 +155,22 @@ export function renderSarifReport(report: CheckReport, options?: SarifRenderOpti
                     id: idx + 1,
                     physicalLocation: {
                       artifactLocation: { uri: locUri },
-                      region: {
-                        startLine: loc.line,
-                        ...(loc.column !== undefined ? { startColumn: loc.column } : {}),
-                      },
+                      region: buildRegion(loc),
                     },
-                    message: { text: `Occurrence #${idx + 1} (${locUri}:${loc.line})` },
+                    message: {
+                      text: `Occurrence #${idx + 1} (${locUri}:${loc.line}:${loc.column ?? 1})`,
+                    },
                   };
                 })
               : undefined;
+
+          const properties: { fix?: Diagnostic["fix"]; regression?: Diagnostic["regression"] } = {};
+          if (d.fix) {
+            properties.fix = d.fix;
+          }
+          if (d.regression) {
+            properties.regression = d.regression;
+          }
 
           return {
             ruleId: d.ruleId,
@@ -149,7 +181,7 @@ export function renderSarifReport(report: CheckReport, options?: SarifRenderOpti
             },
             locations: [primaryLocation],
             ...(related ? { relatedLocations: related } : {}),
-            ...(d.fix ? { properties: { fix: d.fix } } : {}),
+            ...(Object.keys(properties).length > 0 ? { properties } : {}),
           };
         }),
       },
