@@ -5,11 +5,13 @@ import {
   DiagnosticFixSchema,
   ErrorReportSchema,
   generateReportJsonSchema,
+  InvalidIgnoreRecordSchema,
   KANON_PATHS,
   KanonConfigSchema,
   KanonError,
   ReportEnvelopeSchema,
   UiSpecSchema,
+  UndefinedUtilityRecordSchema,
 } from "./index.js";
 
 describe("@kanon-ui/core schemas", () => {
@@ -170,6 +172,34 @@ describe("@kanon-ui/core schemas", () => {
         file: "src/styles/theme.css",
         block: ":root",
         candidates: ["--accent-foreground"],
+      }).success,
+    ).toBe(true);
+
+    // Rejects empty path fields and absolute config.root at trust boundary
+    expect(KanonConfigSchema.safeParse({ cssEntry: "" }).success).toBe(false);
+    expect(KanonConfigSchema.safeParse({ uiDir: "   " }).success).toBe(false);
+    expect(KanonConfigSchema.safeParse({ root: "/" }).success).toBe(false);
+    expect(KanonConfigSchema.safeParse({ root: "C:\\repo" }).success).toBe(false);
+    expect(KanonConfigSchema.safeParse({ root: "apps/web" }).success).toBe(true);
+
+    // Validates candidateTokens and missing-rule invalid ignore reason
+    expect(
+      UndefinedUtilityRecordSchema.safeParse({
+        utility: "text-primry",
+        expectedToken: "--text-primry",
+        candidateTokens: ["--text-primry", "--color-primry"],
+        namespace: "text",
+        file: "src/App.tsx",
+        line: 3,
+        locations: [{ file: "src/App.tsx", line: 3, column: 10 }],
+      }).success,
+    ).toBe(true);
+    expect(
+      InvalidIgnoreRecordSchema.safeParse({
+        file: "src/App.tsx",
+        line: 5,
+        directive: "kanon-ignore-next-line shadow-ui -- reason",
+        reason: "missing-rule",
       }).success,
     ).toBe(true);
   });

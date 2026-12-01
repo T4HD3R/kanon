@@ -178,19 +178,29 @@ export const TsconfigJsonSchema = z
   })
   .loose();
 
+const NonEmptyPathSchema = z.string().trim().min(1);
+const RelativeConfigRootSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine(
+    (val) => !val.startsWith("/") && !val.startsWith("\\") && !/^[a-zA-Z]:/.test(val),
+    "config.root must be a relative path within the workspace",
+  );
+
 export const KanonConfigSchema = z.object({
   $schema: z.string().optional(),
   version: z.literal(1).default(1),
   surface: SurfaceProfileSchema.default("workspace"),
-  root: z.string().default("."),
-  uiDir: z.string().default("src/components/ui"),
+  root: RelativeConfigRootSchema.default("."),
+  uiDir: NonEmptyPathSchema.default("src/components/ui"),
   /** Additional import aliases pointing to uiDir (e.g. "@/components/ui", "@acme/ui"). */
   uiImportAliases: z.array(z.string()).default([]),
-  cssEntry: z.string().default("src/styles/global.css"),
+  cssEntry: NonEmptyPathSchema.default("src/styles/global.css"),
   /** Additional CSS entry files when tokens are split across unlinked stylesheets. */
-  cssEntries: z.array(z.string()).default([]),
-  designDoc: z.string().default("DESIGN.md"),
-  include: z.array(z.string()).default(["src/**/*.{ts,tsx,js,jsx,astro}"]),
+  cssEntries: z.array(NonEmptyPathSchema).default([]),
+  designDoc: NonEmptyPathSchema.default("DESIGN.md"),
+  include: z.array(NonEmptyPathSchema).default(["src/**/*.{ts,tsx,js,jsx,astro}"]),
   exclude: z
     .array(z.string())
     .default([
@@ -354,6 +364,7 @@ export type TokenUtilityUsageRecord = z.infer<typeof TokenUtilityUsageRecordSche
 export const UndefinedUtilityRecordSchema = z.object({
   utility: z.string().min(1),
   expectedToken: z.string().min(1),
+  candidateTokens: z.array(z.string().min(1)).optional(),
   namespace: z.string().min(1),
   file: z.string().min(1),
   line: z.number().int().positive(),
@@ -371,7 +382,7 @@ export const InvalidIgnoreRecordSchema = z.object({
   endLine: z.number().int().positive().optional(),
   endColumn: z.number().int().positive().optional(),
   directive: z.string().min(1),
-  reason: z.enum(["missing-reason"]),
+  reason: z.enum(["missing-reason", "missing-rule"]),
 });
 export type InvalidIgnoreRecord = z.infer<typeof InvalidIgnoreRecordSchema>;
 
