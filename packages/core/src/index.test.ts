@@ -2,13 +2,16 @@ import { describe, expect, it } from "vitest";
 import {
   AssetManifestSchema,
   BaselineSchema,
+  DiagnosticFixSchema,
   ErrorReportSchema,
   generateReportJsonSchema,
+  InvalidIgnoreRecordSchema,
   KANON_PATHS,
   KanonConfigSchema,
   KanonError,
   ReportEnvelopeSchema,
   UiSpecSchema,
+  UndefinedUtilityRecordSchema,
 } from "./index.js";
 
 describe("@kanon-ui/core schemas", () => {
@@ -132,5 +135,72 @@ describe("@kanon-ui/core schemas", () => {
     const schema = generateReportJsonSchema();
     expect(schema["$schema"]).toBe("https://json-schema.org/draft/2020-12/schema");
     expect(Array.isArray(schema["anyOf"])).toBe(true);
+  });
+
+  it("enforces discriminated-union DiagnosticFixSchema and default rules", () => {
+    const parsed = KanonConfigSchema.parse({});
+    expect(parsed.rules.undefinedUtility).toBe("error");
+    expect(parsed.rules.invalidIgnore).toBe("warn");
+
+    // Rejects prose with spaces in `replace.replacement`
+    expect(
+      DiagnosticFixSchema.safeParse({
+        kind: "replace",
+        summary: "Bad prose replacement",
+        target: "text-[11px]",
+        replacement: "@theme semantic token",
+      }).success,
+    ).toBe(false);
+
+    // Accepts literal replacement without whitespace
+    expect(
+      DiagnosticFixSchema.safeParse({
+        kind: "add-import-and-replace",
+        summary: "Use Button",
+        target: "<button>",
+        replacement: "<Button>",
+        import: { source: "@/components/ui/button", named: ["Button"] },
+      }).success,
+    ).toBe(true);
+
+    // Accepts define-token with candidates
+    expect(
+      DiagnosticFixSchema.safeParse({
+        kind: "define-token",
+        summary: "Define token",
+        target: "--accent",
+        file: "src/styles/theme.css",
+        block: ":root",
+        candidates: ["--accent-foreground"],
+      }).success,
+    ).toBe(true);
+
+    // Rejects empty path fields and absolute config.root at trust boundary
+    expect(KanonConfigSchema.safeParse({ cssEntry: "" }).success).toBe(false);
+    expect(KanonConfigSchema.safeParse({ uiDir: "   " }).success).toBe(false);
+    expect(KanonConfigSchema.safeParse({ root: "/" }).success).toBe(false);
+    expect(KanonConfigSchema.safeParse({ root: "C:\\repo" }).success).toBe(false);
+    expect(KanonConfigSchema.safeParse({ root: "apps/web" }).success).toBe(true);
+
+    // Validates candidateTokens and missing-rule invalid ignore reason
+    expect(
+      UndefinedUtilityRecordSchema.safeParse({
+        utility: "text-primry",
+        expectedToken: "--text-primry",
+        candidateTokens: ["--text-primry", "--color-primry"],
+        namespace: "text",
+        file: "src/App.tsx",
+        line: 3,
+        locations: [{ file: "src/App.tsx", line: 3, column: 10 }],
+      }).success,
+    ).toBe(true);
+    expect(
+      InvalidIgnoreRecordSchema.safeParse({
+        file: "src/App.tsx",
+        line: 5,
+        directive: "kanon-ignore-next-line shadow-ui -- reason",
+        reason: "missing-rule",
+      }).success,
+    ).toBe(true);
   });
 });

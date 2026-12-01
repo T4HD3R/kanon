@@ -35,9 +35,13 @@ export function renderHtmlReport(input: HtmlReportInput): string {
 
   const rowsHtml = active
     .map((d) => {
+      const fixCommand =
+        d.fix && "command" in d.fix && typeof d.fix.command === "string"
+          ? d.fix.command
+          : undefined;
       const fixHtml = d.fix
         ? `<div class="fix"><strong>Fix (${escapeHtml(d.fix.kind)}):</strong> ${
-            d.fix.command ? `<code>${escapeHtml(d.fix.command)}</code> — ` : ""
+            fixCommand ? `<code>${escapeHtml(fixCommand)}</code> — ` : ""
           }${escapeHtml(d.fix.summary)}</div>`
         : d.suggestion
           ? `<div class="suggestion">${escapeHtml(d.suggestion)}</div>`

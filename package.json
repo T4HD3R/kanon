@@ -22,6 +22,7 @@
     "knip": "knip",
     "check": "pnpm lint && pnpm format:check && pnpm typecheck && pnpm test && pnpm knip",
     "pack:smoke": "node scripts/verify-pack.mjs",
+    "fp:suite": "node scripts/fp-suite.mjs",
     "schema:generate": "node scripts/generate-schema.mjs",
     "changeset": "changeset",
     "version-packages": "changeset version",

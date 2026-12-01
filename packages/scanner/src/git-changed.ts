@@ -197,10 +197,12 @@ export function filterDiagnosticsByChangedFiles(
       return true;
     }
 
-    // Editing CSS tokens can drift DESIGN.md or break references in untouched TSX files
+    // Editing CSS tokens can drift DESIGN.md or break references/utilities in untouched TSX files
     if (
       cssChanged &&
-      (diag.ruleId === "kanon/token-drift" || diag.ruleId === "kanon/undefined-token")
+      (diag.ruleId === "kanon/token-drift" ||
+        diag.ruleId === "kanon/undefined-token" ||
+        diag.ruleId === "kanon/undefined-utility")
     ) {
       return true;
     }

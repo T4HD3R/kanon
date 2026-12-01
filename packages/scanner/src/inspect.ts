@@ -6,6 +6,7 @@ import type {
   KanonConfig,
   PrimitiveRecord,
   TokenReferenceRecord,
+  TokenUtilityUsageRecord,
 } from "@kanon-ui/core";
 import {
   classifyTokenGroup,
@@ -30,6 +31,8 @@ export interface InspectTokenResult {
   docToken?: DocTokenRecord;
   references: TokenReferenceRecord[];
   totalReferences: number;
+  utilityUsages?: TokenUtilityUsageRecord;
+  totalUtilityUsages: number;
   relatedDiagnostics: Diagnostic[];
 }
 
@@ -80,10 +83,10 @@ function buildPrimitiveResult(
   primitive: PrimitiveRecord,
   config?: Pick<KanonConfig, "uiDir" | "uiImportAliases">,
 ): InspectPrimitiveResult {
-  const usedInFiles = inventory.files
+  const fromFiles = inventory.files
     .filter((f) => f.uiImports.includes(primitive.name))
-    .map((f) => f.file)
-    .toSorted();
+    .map((f) => f.file);
+  const usedInFiles = [...new Set([...fromFiles, ...(primitive.importers ?? [])])].toSorted();
 
   const relatedDiagnostics = diagnostics.filter((d) => {
     if (d.file === primitive.file) {
@@ -97,7 +100,7 @@ function buildPrimitiveResult(
     kind: "primitive",
     query,
     primitive,
-    importPath: resolvePrimitiveImportPath(primitive.file, config),
+    importPath: primitive.importSpecifier ?? resolvePrimitiveImportPath(primitive.file, config),
     usedInFiles,
     relatedDiagnostics,
   };
@@ -113,6 +116,8 @@ function buildTokenResult(
     .filter((r) => r.token === token.name)
     .toSorted((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
   const totalReferences = references.reduce((sum, r) => sum + r.count, 0);
+  const utilityUsages = inventory.tokenUtilityUsages?.find((u) => u.token === token.name);
+  const totalUtilityUsages = utilityUsages?.count ?? 0;
   const docToken = inventory.docTokens.find((d) => d.name === token.name);
   const relatedDiagnostics = diagnostics.filter((d) => {
     const segments = d.fingerprint.split("::");
@@ -127,6 +132,8 @@ function buildTokenResult(
     ...(docToken ? { docToken } : {}),
     references,
     totalReferences,
+    ...(utilityUsages ? { utilityUsages } : {}),
+    totalUtilityUsages,
     relatedDiagnostics,
   };
 }

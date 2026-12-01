@@ -1,5 +1,13 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -464,12 +472,78 @@ describe("kanon cli", () => {
     expect(warnReport.summary.regressions).toBe(1);
     expect(warnReport.diagnostics[0]?.newLocations).toHaveLength(1);
 
-    // With --fail-on-regression, warn-tier regression exits 1
+    // With --fail-on-regression, warn-tier regression exits 1 and emits valid SARIF 2.1.0 spans
     logs.length = 0;
     process.exitCode = undefined;
     await runCli(["node", "kanon", "check", "--cwd", repo, "--fail-on-regression", "--json"]);
     expect(process.exitCode).toBe(1);
     const strictReport = CheckReportSchema.parse(JSON.parse(logs.join("\n")));
     expect(strictReport.summary.regressions).toBe(1);
+    const regDiag = strictReport.diagnostics[0];
+    expect(regDiag?.endLine).toBe(regDiag?.line);
+
+    logs.length = 0;
+    process.exitCode = undefined;
+    await runCli(["node", "kanon", "check", "--cwd", repo, "--fail-on-regression", "--sarif"]);
+    expect(process.exitCode).toBe(1);
+    const regSarif = JSON.parse(logs.join("\n")) as {
+      runs: Array<{
+        results: Array<{
+          locations: Array<{
+            physicalLocation: {
+              region: {
+                startLine: number;
+                startColumn?: number;
+                endLine?: number;
+                endColumn?: number;
+              };
+            };
+          }>;
+        }>;
+      }>;
+    };
+    const regRegion = regSarif.runs[0]?.results[0]?.locations[0]?.physicalLocation.region;
+    expect(regRegion?.startLine).toBe(9);
+    expect(regRegion?.endLine).toBe(9);
+    expect((regRegion?.endColumn ?? 0) > (regRegion?.startColumn ?? 0)).toBe(true);
+  });
+
+  it("refuses to overwrite files outside workspace boundary via symlinked .kanon targets", async () => {
+    const parent = mkdtempSync(path.join(os.tmpdir(), "kanon-cli-sec-"));
+    tempDirs.push(parent);
+    const victimFile = path.join(parent, "victim.txt");
+    writeFileSync(victimFile, "ORIGINAL_CONTENT\n", "utf8");
+
+    const repo = path.join(parent, "repo");
+    mkdirSync(path.join(repo, "src/styles"), { recursive: true });
+    mkdirSync(path.join(repo, ".kanon"), { recursive: true });
+    writeFileSync(path.join(repo, "src/styles/global.css"), ":root { --primary: #111; }\n", "utf8");
+    writeFileSync(
+      path.join(repo, "src/App.tsx"),
+      'export function App() { return <div style={{ color: "var(--primary)" }} />; }\n',
+      "utf8",
+    );
+
+    let symlinkCreated = false;
+    try {
+      symlinkSync(victimFile, path.join(repo, ".kanon/baseline.json"), "file");
+      symlinkCreated = true;
+    } catch {
+      // Windows hosts without symlink privilege skip gracefully
+    }
+    if (!symlinkCreated) {
+      return;
+    }
+
+    const logs: string[] = [];
+    vi.spyOn(console, "log").mockImplementation((msg?: unknown) => {
+      logs.push(String(msg ?? ""));
+    });
+
+    await runCli(["node", "kanon", "check", "--cwd", repo, "--update-baseline", "--json"]);
+    expect(process.exitCode).toBe(2);
+    const errReport = ErrorReportSchema.parse(JSON.parse(logs.join("\n")));
+    expect(errReport.error.code).toBe("KANON_RUNTIME_ERROR");
+    expect(readFileSync(victimFile, "utf8")).toBe("ORIGINAL_CONTENT\n");
   });
 });

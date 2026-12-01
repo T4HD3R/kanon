@@ -85,6 +85,9 @@ export const RequiredViewStateSchema = z.enum([
 ]);
 export type RequiredViewState = z.infer<typeof RequiredViewStateSchema>;
 
+export const TokenBlockKindSchema = z.enum([":root", "@theme", "@theme inline"]);
+export type TokenBlockKind = z.infer<typeof TokenBlockKindSchema>;
+
 export const SourceLocationSchema = z.object({
   file: z.string().min(1),
   line: z.number().int().positive(),
@@ -94,13 +97,57 @@ export const SourceLocationSchema = z.object({
 });
 export type SourceLocation = z.infer<typeof SourceLocationSchema>;
 
-export const DiagnosticFixSchema = z.object({
-  kind: z.enum(["command", "replace", "refactor"]),
-  summary: z.string().min(1),
-  command: z.string().min(1).optional(),
-  target: z.string().min(1).optional(),
-  replacement: z.string().min(1).optional(),
+export const DiagnosticFixImportSchema = z.object({
+  source: z.string().min(1),
+  named: z.array(z.string().min(1)).min(1),
 });
+export type DiagnosticFixImport = z.infer<typeof DiagnosticFixImportSchema>;
+
+export const DiagnosticFixSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("run-command"),
+    summary: z.string().min(1),
+    command: z.string().min(1),
+  }),
+  z.object({
+    kind: z.literal("define-token"),
+    summary: z.string().min(1),
+    target: z.string().min(1),
+    file: z.string().min(1).optional(),
+    block: TokenBlockKindSchema.optional(),
+    candidates: z.array(z.string().min(1)),
+  }),
+  z.object({
+    kind: z.literal("replace"),
+    summary: z.string().min(1),
+    target: z.string().min(1),
+    /** Literal replacement token without whitespace prose. */
+    replacement: z.string().regex(/^\S+$/),
+  }),
+  z.object({
+    kind: z.literal("add-import-and-replace"),
+    summary: z.string().min(1),
+    target: z.string().min(1),
+    /** Literal replacement tag or identifier without whitespace prose. */
+    replacement: z.string().regex(/^\S+$/),
+    import: DiagnosticFixImportSchema,
+  }),
+  z.object({
+    kind: z.literal("review"),
+    summary: z.string().min(1),
+    target: z.string().min(1),
+    importers: z.array(z.string()),
+    import: DiagnosticFixImportSchema.optional(),
+  }),
+  z.object({
+    kind: z.literal("refactor"),
+    summary: z.string().min(1),
+    target: z.string().min(1).optional(),
+    command: z.string().min(1).optional(),
+    file: z.string().min(1).optional(),
+    block: TokenBlockKindSchema.optional(),
+  }),
+]);
 export type DiagnosticFix = z.infer<typeof DiagnosticFixSchema>;
 
 export const ComponentsJsonSchema = z
@@ -131,19 +178,29 @@ export const TsconfigJsonSchema = z
   })
   .loose();
 
+const NonEmptyPathSchema = z.string().trim().min(1);
+const RelativeConfigRootSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine(
+    (val) => !val.startsWith("/") && !val.startsWith("\\") && !/^[a-zA-Z]:/.test(val),
+    "config.root must be a relative path within the workspace",
+  );
+
 export const KanonConfigSchema = z.object({
   $schema: z.string().optional(),
   version: z.literal(1).default(1),
   surface: SurfaceProfileSchema.default("workspace"),
-  root: z.string().default("."),
-  uiDir: z.string().default("src/components/ui"),
+  root: RelativeConfigRootSchema.default("."),
+  uiDir: NonEmptyPathSchema.default("src/components/ui"),
   /** Additional import aliases pointing to uiDir (e.g. "@/components/ui", "@acme/ui"). */
   uiImportAliases: z.array(z.string()).default([]),
-  cssEntry: z.string().default("src/styles/global.css"),
+  cssEntry: NonEmptyPathSchema.default("src/styles/global.css"),
   /** Additional CSS entry files when tokens are split across unlinked stylesheets. */
-  cssEntries: z.array(z.string()).default([]),
-  designDoc: z.string().default("DESIGN.md"),
-  include: z.array(z.string()).default(["src/**/*.{ts,tsx,js,jsx,astro}"]),
+  cssEntries: z.array(NonEmptyPathSchema).default([]),
+  designDoc: NonEmptyPathSchema.default("DESIGN.md"),
+  include: z.array(NonEmptyPathSchema).default(["src/**/*.{ts,tsx,js,jsx,astro}"]),
   exclude: z
     .array(z.string())
     .default([
@@ -158,11 +215,13 @@ export const KanonConfigSchema = z.object({
     .object({
       tokenDrift: RuleSeveritySchema.default("error"),
       undefinedToken: RuleSeveritySchema.default("error"),
+      undefinedUtility: RuleSeveritySchema.default("error"),
       missingCssEntry: RuleSeveritySchema.default("error"),
       brokenAsset: RuleSeveritySchema.default("error"),
       shadowUi: RuleSeveritySchema.default("warn"),
       unusedPrimitives: RuleSeveritySchema.default("warn"),
       repeatedArbitraryValues: RuleSeveritySchema.default("warn"),
+      invalidIgnore: RuleSeveritySchema.default("warn"),
       arbitraryValueMinCount: z.number().int().min(2).default(5),
       godView: RuleSeveritySchema.default("advisory"),
       godViewMaxLines: z.number().int().positive().default(400),
@@ -172,11 +231,13 @@ export const KanonConfigSchema = z.object({
     .default({
       tokenDrift: "error",
       undefinedToken: "error",
+      undefinedUtility: "error",
       missingCssEntry: "error",
       brokenAsset: "error",
       shadowUi: "warn",
       unusedPrimitives: "warn",
       repeatedArbitraryValues: "warn",
+      invalidIgnore: "warn",
       arbitraryValueMinCount: 5,
       godView: "advisory",
       godViewMaxLines: 400,
@@ -242,9 +303,12 @@ export const PrimitiveRecordSchema = z.object({
   name: z.string().min(1),
   file: z.string().min(1),
   line: z.number().int().positive(),
+  column: z.number().int().positive().optional(),
+  importSpecifier: z.string().min(1).optional(),
   exports: z.array(z.string()),
   variants: z.array(z.string()),
   usageCount: z.number().int().nonnegative(),
+  importers: z.array(z.string()).optional(),
 });
 export type PrimitiveRecord = z.infer<typeof PrimitiveRecordSchema>;
 
@@ -262,6 +326,7 @@ export const DocTokenRecordSchema = z.object({
   name: z.string().min(1),
   file: z.string().min(1),
   line: z.number().int().positive(),
+  column: z.number().int().positive().optional(),
   lightValue: z.string().optional(),
   darkValue: z.string().optional(),
 });
@@ -271,15 +336,69 @@ export const TokenReferenceRecordSchema = z.object({
   token: z.string().min(1),
   file: z.string().min(1),
   line: z.number().int().positive(),
+  column: z.number().int().positive().optional(),
+  endLine: z.number().int().positive().optional(),
+  endColumn: z.number().int().positive().optional(),
   lines: z.array(z.number().int().positive()),
+  locations: z.array(SourceLocationSchema).optional(),
   count: z.number().int().positive(),
 });
 export type TokenReferenceRecord = z.infer<typeof TokenReferenceRecordSchema>;
+
+export const TokenUtilityFileUsageSchema = z.object({
+  file: z.string().min(1),
+  count: z.number().int().positive(),
+  utilities: z.array(z.string()),
+  lines: z.array(z.number().int().positive()),
+});
+export type TokenUtilityFileUsage = z.infer<typeof TokenUtilityFileUsageSchema>;
+
+export const TokenUtilityUsageRecordSchema = z.object({
+  token: z.string().min(1),
+  count: z.number().int().positive(),
+  utilities: z.array(z.string()),
+  files: z.array(TokenUtilityFileUsageSchema),
+});
+export type TokenUtilityUsageRecord = z.infer<typeof TokenUtilityUsageRecordSchema>;
+
+export const UndefinedUtilityRecordSchema = z.object({
+  utility: z.string().min(1),
+  expectedToken: z.string().min(1),
+  candidateTokens: z.array(z.string().min(1)).optional(),
+  namespace: z.string().min(1),
+  file: z.string().min(1),
+  line: z.number().int().positive(),
+  column: z.number().int().positive().optional(),
+  endLine: z.number().int().positive().optional(),
+  endColumn: z.number().int().positive().optional(),
+  locations: z.array(SourceLocationSchema),
+});
+export type UndefinedUtilityRecord = z.infer<typeof UndefinedUtilityRecordSchema>;
+
+export const InvalidIgnoreRecordSchema = z.object({
+  file: z.string().min(1),
+  line: z.number().int().positive(),
+  column: z.number().int().positive().optional(),
+  endLine: z.number().int().positive().optional(),
+  endColumn: z.number().int().positive().optional(),
+  directive: z.string().min(1),
+  reason: z.enum(["missing-reason", "missing-rule"]),
+});
+export type InvalidIgnoreRecord = z.infer<typeof InvalidIgnoreRecordSchema>;
+
+export const RawTagHintSchema = z.enum(["toggle", "tab", "radio", "button"]);
+export type RawTagHint = z.infer<typeof RawTagHintSchema>;
+
+export const RawTagOccurrenceSchema = SourceLocationSchema.extend({
+  hint: RawTagHintSchema.optional(),
+});
+export type RawTagOccurrence = z.infer<typeof RawTagOccurrenceSchema>;
 
 export const CustomCssClassRecordSchema = z.object({
   className: z.string().min(1),
   file: z.string().min(1),
   line: z.number().int().positive(),
+  column: z.number().int().positive().optional(),
   usageCount: z.number().int().nonnegative(),
   locations: z.array(SourceLocationSchema),
   matchedPrimitive: z.string().optional(),
@@ -300,8 +419,10 @@ export const ScannedFileRecordSchema = z.object({
   uiImports: z.array(z.string()),
   rawInteractiveTags: z.record(z.string(), z.number().int().nonnegative()),
   rawInteractiveTagLines: z.record(z.string(), z.array(z.number().int().positive())),
+  rawInteractiveTagLocations: z.record(z.string(), z.array(RawTagOccurrenceSchema)).optional(),
   useStateCount: z.number().int().nonnegative(),
   firstUseStateLine: z.number().int().positive().optional(),
+  firstUseStateColumn: z.number().int().positive().optional(),
   inlineStyleCount: z.number().int().nonnegative(),
 });
 export type ScannedFileRecord = z.infer<typeof ScannedFileRecordSchema>;
@@ -313,11 +434,16 @@ export const InventorySchema = z.object({
   durationMs: z.number().nonnegative(),
   cssEntry: z.string().optional(),
   cssFiles: z.array(z.string()).optional(),
+  primaryTokenFile: z.string().min(1).optional(),
+  primaryTokenBlock: TokenBlockKindSchema.optional(),
   designDoc: z.string().optional(),
   primitives: z.array(PrimitiveRecordSchema),
   cssTokens: z.array(CssTokenRecordSchema),
   docTokens: z.array(DocTokenRecordSchema),
   tokenReferences: z.array(TokenReferenceRecordSchema),
+  tokenUtilityUsages: z.array(TokenUtilityUsageRecordSchema).optional(),
+  undefinedUtilities: z.array(UndefinedUtilityRecordSchema).optional(),
+  invalidIgnores: z.array(InvalidIgnoreRecordSchema).optional(),
   customCssClasses: z.array(CustomCssClassRecordSchema),
   arbitraryValues: z.array(ArbitraryValueRecordSchema),
   files: z.array(ScannedFileRecordSchema),
@@ -330,6 +456,8 @@ export const DiagnosticSchema = z.object({
   file: z.string().min(1),
   line: z.number().int().positive(),
   column: z.number().int().positive().optional(),
+  endLine: z.number().int().positive().optional(),
+  endColumn: z.number().int().positive().optional(),
   /** Stable identifier used for baseline freezing across line-number shifts. */
   fingerprint: z.string().min(1),
   message: z.string().min(1),
@@ -343,6 +471,7 @@ export const DiagnosticSchema = z.object({
   regression: RegressionInfoSchema.optional(),
   /** Machine-actionable remediation guidance for AI coding agents. */
   fix: DiagnosticFixSchema.optional(),
+  /** @deprecated Use `fix.summary` instead. */
   suggestion: z.string().optional(),
 });
 export type Diagnostic = z.infer<typeof DiagnosticSchema>;

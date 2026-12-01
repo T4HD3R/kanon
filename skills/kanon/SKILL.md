@@ -19,17 +19,17 @@ Use this skill whenever creating or modifying production UI in a repository mana
 
 - Before wiring a specific component or custom property, run `npx kanon-ui inspect <target>` instead of loading full JSON inventories:
   - Primitive by name or exported symbol: `npx kanon-ui inspect button` or `npx kanon-ui inspect CardHeader`
-  - CSS token: `npx kanon-ui inspect --primary`
+  - CSS token (including `@theme`-mapped Tailwind utility usages): `npx kanon-ui inspect --primary`
   - Machine-readable output: append `--json`
 
 ### 3. Implement Faithfully to Repository Source of Truth
 
 - Map every interactive region to installed primitives (`uiDir`) using the import path shown in `context.md` / `inspect`.
-- Reference only defined CSS tokens; when a visual mockup conflicts with repository tokens, follow repository tokens (or explicitly update the CSS source of truth first).
+- Reference only defined CSS tokens and valid Tailwind `@theme` utilities; when a visual mockup conflicts with repository tokens, follow repository tokens (or explicitly update the CSS source of truth first).
 - Act on `advisory` signals (`kanon/god-view`, `kanon/state-soup`) proactively by decomposing large views and modeling explicit view states (`idle | loading | empty | error | ready`).
-- For rare, genuinely intentional exceptions, add an explicit reasoned inline ignore (never omit `-- <reason>`):
+- For rare, genuinely intentional exceptions, add an explicit reasoned inline ignore (never omit `-- <reason>`, or `kanon/invalid-ignore` will warn):
   - TSX/JS: `// kanon-ignore-next-line kanon/shadow-ui -- <concrete reason>`
-  - CSS: `/* kanon-ignore kanon/shadow-ui -- <concrete reason> */`
+  - CSS: `/* kanon-ignore-next-line kanon/shadow-ui -- <concrete reason> */`
 
 ### 4. Verify Incrementally & Apply Structured Fixes
 
@@ -37,10 +37,11 @@ Use this skill whenever creating or modifying production UI in a repository mana
   ```bash
   npx kanon-ui check --changed --json
   ```
-- Inspect every returned diagnostic and apply its structured `fix`:
+- Inspect every returned diagnostic and apply its structured `fix` (discriminated by `fix.kind`: `run-command`, `define-token`, `replace`, `add-import-and-replace`, `review`, or `refactor`):
   - **`kanon/token-drift`**: Run `npx kanon-ui sync` (updates managed `<!-- kanon:tokens:start/end -->` blocks or drifted inline rows in `DESIGN.md` and refreshes `.kanon/.cache/`).
-  - **`kanon/undefined-token`**: Replace with a valid semantic token found via `context.md` / `npx kanon-ui inspect`, or define it in the CSS source of truth.
-  - **`kanon/shadow-ui` / `kanon/repeated-arbitrary-value`**: Replace with the suggested installed primitive or `@theme` token across all listed `locations`.
+  - **`kanon/undefined-token` / `kanon/undefined-utility`**: Replace with a valid semantic token or candidate from `fix.candidates`, or define `fix.target` in `fix.file` (`fix.block`).
+  - **`kanon/shadow-ui` / `kanon/repeated-arbitrary-value`**: Replace with the suggested installed primitive (`fix.import` + `fix.replacement`) or `@theme` token across all listed `locations`.
+  - **`kanon/unused-primitive`**: Treated as `fix.kind: "review"` — verify whether it is kept for future use or referenced dynamically before ever removing it.
 - Before finishing or opening a PR, run the full check alongside single-file linting and typechecking:
   ```bash
   npx kanon-ui check

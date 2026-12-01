@@ -1,3 +1,5 @@
+import type { SourceLocation } from "@kanon-ui/core";
+
 /**
  * Precomputes 0-based UTF-16 char start offsets for every 1-based line in a source string.
  * Matches both JS string/regex `match.index` and `oxc-parser` JS-binding AST spans.
@@ -16,23 +18,67 @@ export function buildLineIndex(source: string): number[] {
  * Converts a 0-based offset to a 1-based line number using binary search.
  */
 export function offsetToLine(lineStarts: readonly number[], offset: number): number {
+  return offsetToPosition(lineStarts, offset).line;
+}
+
+/**
+ * Converts a 0-based UTF-16 offset to 1-based `{ line, column }` coordinates.
+ */
+export function offsetToPosition(
+  lineStarts: readonly number[],
+  offset: number,
+): { line: number; column: number } {
+  const clamped = Math.max(0, offset);
   let low = 0;
   let high = lineStarts.length - 1;
   while (low <= high) {
     const mid = (low + high) >>> 1;
     const start = lineStarts[mid] ?? 0;
-    if (start <= offset) {
+    if (start <= clamped) {
       low = mid + 1;
     } else {
       high = mid - 1;
     }
   }
-  return Math.max(1, high + 1);
+  const lineIdx = Math.max(0, high);
+  const lineStart = lineStarts[lineIdx] ?? 0;
+  return {
+    line: lineIdx + 1,
+    column: Math.max(1, clamped - lineStart + 1),
+  };
+}
+
+/**
+ * Builds a 1-based SourceLocation (with column and optional endLine/endColumn) from offsets.
+ */
+export function spanToLocation(
+  file: string,
+  lineStarts: readonly number[],
+  startOffset: number,
+  endOffset?: number,
+): SourceLocation {
+  const start = offsetToPosition(lineStarts, startOffset);
+  if (endOffset !== undefined && endOffset > startOffset) {
+    const end = offsetToPosition(lineStarts, endOffset);
+    return {
+      file,
+      line: start.line,
+      column: start.column,
+      endLine: end.line,
+      endColumn: end.column,
+    };
+  }
+  return {
+    file,
+    line: start.line,
+    column: start.column,
+  };
 }
 
 /**
  * Masks exact `{ start, end }` UTF-16 spans (e.g. `oxc-parser` `parsed.comments`) with spaces
- * while preserving every `\r`/`\n` newline so regex offsets map 1-to-1 to exact lines.
+ * while preserving every `\r`/`\n` newline and exact UTF-16 string length (including astral
+ * surrogate pairs such as emojis) so regex offsets map 1-to-1 to exact lines and columns.
  */
 export function maskSpansPreservingLines(
   source: string,
@@ -41,18 +87,45 @@ export function maskSpansPreservingLines(
   if (spans.length === 0) {
     return source;
   }
-  const chars = [...source];
+  const len = source.length;
+  const clamped: Array<{ start: number; end: number }> = [];
   for (const span of spans) {
-    const start = Math.max(0, Math.min(source.length, span.start));
-    const end = Math.max(start, Math.min(source.length, span.end));
-    for (let i = start; i < end; i += 1) {
-      const ch = chars[i];
-      if (ch !== "\n" && ch !== "\r") {
-        chars[i] = " ";
-      }
+    const start = Math.max(0, Math.min(len, span.start));
+    const end = Math.max(start, Math.min(len, span.end));
+    if (end > start) {
+      clamped.push({ start, end });
     }
   }
-  return chars.join("");
+  if (clamped.length === 0) {
+    return source;
+  }
+
+  clamped.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const cur of clamped) {
+    const prev = merged[merged.length - 1];
+    if (prev && cur.start <= prev.end) {
+      prev.end = Math.max(prev.end, cur.end);
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const span of merged) {
+    if (span.start > cursor) {
+      parts.push(source.slice(cursor, span.start));
+    }
+    // Without the `/u` flag, `/[^\r\n]/g` replaces each UTF-16 code unit with one space,
+    // keeping surrogate-pair lengths and all downstream UTF-16 offsets strictly identical.
+    parts.push(source.slice(span.start, span.end).replace(/[^\r\n]/g, " "));
+    cursor = span.end;
+  }
+  if (cursor < len) {
+    parts.push(source.slice(cursor));
+  }
+  return parts.join("");
 }
 
 /**
