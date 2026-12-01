@@ -77,7 +77,7 @@ When an exception is intentional, suppress a single site with a mandatory `-- <r
 ```
 
 ```css
-/* kanon-ignore kanon/shadow-ui -- legacy print stylesheet card */
+/* kanon-ignore-next-line kanon/shadow-ui -- legacy print stylesheet card */
 .print-card { ... }
 ```
 

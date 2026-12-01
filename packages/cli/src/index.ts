@@ -139,9 +139,11 @@ function assertValidCwd(cwd: string): string {
 
 function loadConfig(cwd: string): KanonConfig {
   const absCwd = assertValidCwd(cwd);
+  const workspaceRoot = findWorkspaceRoot(absCwd);
   const configPath = path.resolve(absCwd, KANON_PATHS.config);
   if (existsSync(configPath)) {
     try {
+      assertWithinBoundary(workspaceRoot, configPath, KANON_PATHS.config);
       const raw = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
       return KanonConfigSchema.parse(raw);
     } catch (err) {
@@ -165,11 +167,13 @@ function loadConfig(cwd: string): KanonConfig {
 }
 
 function loadBaseline(cwd: string): Baseline | undefined {
+  const workspaceRoot = findWorkspaceRoot(cwd);
   const baselinePath = path.resolve(cwd, KANON_PATHS.baseline);
   if (!existsSync(baselinePath)) {
     return undefined;
   }
   try {
+    assertWithinBoundary(workspaceRoot, baselinePath, KANON_PATHS.baseline);
     const raw = JSON.parse(readFileSync(baselinePath, "utf8")) as unknown;
     return BaselineSchema.parse(raw);
   } catch (err) {
@@ -181,16 +185,28 @@ function loadBaseline(cwd: string): Baseline | undefined {
   }
 }
 
-function writeCacheFiles(absCwd: string, inventory: unknown, contextMarkdown: string): void {
+function writeCacheFiles(
+  absCwd: string,
+  workspaceRoot: string,
+  inventory: unknown,
+  contextMarkdown: string,
+): void {
+  const kanonDir = path.resolve(absCwd, KANON_PATHS.dir);
   const cacheDir = path.resolve(absCwd, KANON_PATHS.cacheDir);
+  const gitignorePath = path.join(cacheDir, ".gitignore");
+  const inventoryPath = path.resolve(absCwd, KANON_PATHS.inventory);
+  const contextPath = path.resolve(absCwd, KANON_PATHS.context);
+
+  assertWithinBoundary(workspaceRoot, kanonDir, KANON_PATHS.dir);
+  assertWithinBoundary(workspaceRoot, cacheDir, KANON_PATHS.cacheDir);
+  assertWithinBoundary(workspaceRoot, gitignorePath, `${KANON_PATHS.cacheDir}/.gitignore`);
+  assertWithinBoundary(workspaceRoot, inventoryPath, KANON_PATHS.inventory);
+  assertWithinBoundary(workspaceRoot, contextPath, KANON_PATHS.context);
+
   mkdirSync(cacheDir, { recursive: true });
-  writeFileSync(path.join(cacheDir, ".gitignore"), "*\n!.gitignore\n", "utf8");
-  writeFileSync(
-    path.resolve(absCwd, KANON_PATHS.inventory),
-    `${JSON.stringify(inventory, null, 2)}\n`,
-    "utf8",
-  );
-  writeFileSync(path.resolve(absCwd, KANON_PATHS.context), contextMarkdown, "utf8");
+  writeFileSync(gitignorePath, "*\n!.gitignore\n", "utf8");
+  writeFileSync(inventoryPath, `${JSON.stringify(inventory, null, 2)}\n`, "utf8");
+  writeFileSync(contextPath, contextMarkdown, "utf8");
 }
 
 function formatLoc(loc: { file: string; line: number; column?: number | undefined }): string {
@@ -448,21 +464,26 @@ export function createProgram(): Command {
         }
         const tooling = detectProjectTooling(absCwd, cssAbsPath);
 
-        mkdirSync(path.resolve(absCwd, KANON_PATHS.dir), { recursive: true });
+        const kanonDir = path.resolve(absCwd, KANON_PATHS.dir);
+        assertWithinBoundary(workspaceRoot, kanonDir, KANON_PATHS.dir);
+        mkdirSync(kanonDir, { recursive: true });
         if (!configExisted) {
+          assertWithinBoundary(workspaceRoot, configPath, KANON_PATHS.config);
           writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
         }
 
         const { inventory, diagnostics, contextMarkdown } = await scanRepository(absCwd, config, {
           expectCssEntry: hasDeclaredOrExistingCss,
         });
-        writeCacheFiles(absCwd, inventory, contextMarkdown);
+        writeCacheFiles(absCwd, workspaceRoot, inventory, contextMarkdown);
 
         const shouldWriteBaseline =
           options.baseline || (options.yes && !existsSync(baselinePath) && diagnostics.length > 0);
         let baselineWrittenCount: number | undefined;
         if (shouldWriteBaseline) {
           const nextBaseline = createBaseline(diagnostics, { rootDir: inventory.root });
+          assertWithinBoundary(workspaceRoot, path.dirname(baselinePath), KANON_PATHS.dir);
+          assertWithinBoundary(workspaceRoot, baselinePath, KANON_PATHS.baseline);
           mkdirSync(path.dirname(baselinePath), { recursive: true });
           writeFileSync(baselinePath, `${JSON.stringify(nextBaseline, null, 2)}\n`, "utf8");
           baselineWrittenCount = nextBaseline.entries.length;
@@ -564,11 +585,12 @@ export function createProgram(): Command {
     .option("--json", "Output raw inventory JSON", false)
     .action(async (options: { cwd: string; write: boolean; json: boolean }) => {
       const absCwd = assertValidCwd(options.cwd);
+      const workspaceRoot = findWorkspaceRoot(absCwd);
       const config = loadConfig(absCwd);
       const { inventory, diagnostics, contextMarkdown } = await scanRepository(absCwd, config);
 
       if (options.write) {
-        writeCacheFiles(absCwd, inventory, contextMarkdown);
+        writeCacheFiles(absCwd, workspaceRoot, inventory, contextMarkdown);
       }
 
       if (options.json) {
@@ -652,7 +674,7 @@ export function createProgram(): Command {
       });
 
       const finalScan = docSync.updated ? await scanRepository(absCwd, config) : firstScan;
-      writeCacheFiles(absCwd, finalScan.inventory, finalScan.contextMarkdown);
+      writeCacheFiles(absCwd, workspaceRoot, finalScan.inventory, finalScan.contextMarkdown);
 
       if (options.json) {
         console.log(
@@ -763,6 +785,8 @@ export function createProgram(): Command {
 
         if (options.updateBaseline) {
           const baselinePath = path.resolve(absCwd, KANON_PATHS.baseline);
+          assertWithinBoundary(workspaceRoot, path.dirname(baselinePath), KANON_PATHS.dir);
+          assertWithinBoundary(workspaceRoot, baselinePath, KANON_PATHS.baseline);
           mkdirSync(path.dirname(baselinePath), { recursive: true });
           const nextBaseline = createBaseline(diagnostics, { rootDir: inventory.root });
           writeFileSync(baselinePath, `${JSON.stringify(nextBaseline, null, 2)}\n`, "utf8");

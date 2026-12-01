@@ -19,9 +19,10 @@ import { CheckReportSchema } from "../packages/core/dist/index.js";
 
 const repoRoot = path.resolve(import.meta.dirname, "..");
 const cliBin = path.join(repoRoot, "packages", "cli", "dist", "cli.js");
+const userSuffix = typeof process.getuid === "function" ? String(process.getuid()) : "user";
 const cacheDir = process.env["KANON_FP_CACHE"]
   ? path.resolve(process.env["KANON_FP_CACHE"])
-  : path.join(os.tmpdir(), "kanon-fp-suite-cache");
+  : path.join(os.tmpdir(), `kanon-fp-suite-cache-${userSuffix}`);
 
 if (!existsSync(cliBin)) {
   throw new Error(`Built CLI not found at ${cliBin}. Run "pnpm build" first.`);
@@ -159,7 +160,7 @@ function assertExactFingerprints(label, items, expected) {
 }
 
 function runGit(args, cwd) {
-  return execFileSync("git", args, {
+  return execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
