@@ -11,7 +11,13 @@ import type {
 } from "@kanon-ui/core";
 import { parseSync, Visitor } from "oxc-parser";
 import { type PathAliasMapping, resolveAliasSpecifier } from "./config-discovery.js";
-import { type InlineIgnoreMap, isRuleIgnoredAtLine, parseInlineIgnoresDetailed } from "./ignore.js";
+import {
+  type InlineIgnoreMap,
+  isRuleIgnoredAtLine,
+  type ParsedInlineIgnores,
+  parseInlineIgnoresDetailed,
+  parseInlineIgnoresFromComments,
+} from "./ignore.js";
 import {
   buildLineIndex,
   maskSpansPreservingLines,
@@ -262,11 +268,60 @@ function inferButtonHint(attributes: ReadonlyArray<Record<string, unknown>>): Ra
 }
 
 function collectCssSelfDeclarationsFromText(text: string, out: Set<string>): void {
-  for (const match of text.matchAll(/(--[a-zA-Z0-9_-]+)\s*:/g)) {
+  for (const match of text.matchAll(/(?<![a-zA-Z0-9_-])(--[a-zA-Z0-9_-]+)\s*:/g)) {
     if (match[1]) {
       out.add(match[1]);
     }
   }
+}
+
+interface RawModuleImportSpec {
+  spec: string;
+  names: string[];
+}
+
+interface LocatedTokenSpan {
+  token: string;
+  startOffset: number;
+  endOffset: number;
+}
+
+function collectTwVarShorthandInSlice(
+  rawSlice: string,
+  baseOffset: number,
+  out: LocatedTokenSpan[],
+): void {
+  if (!rawSlice.includes("--")) {
+    return;
+  }
+  for (const match of rawSlice.matchAll(TW_V4_VAR_SHORTHAND_REGEX)) {
+    const token = match[1];
+    if (token) {
+      const startOffset = baseOffset + (match.index ?? 0);
+      out.push({ token, startOffset, endOffset: startOffset + match[0].length });
+    }
+  }
+}
+
+function extractRawReExportSpecs(parsed: ReturnType<typeof parseSync>): RawModuleImportSpec[] {
+  const byModule = new Map<string, string[]>();
+  for (const exp of parsed.module.staticExports) {
+    for (const entry of exp.entries) {
+      if (entry.isType) {
+        continue;
+      }
+      const req = entry.moduleRequest?.value;
+      if (!req) {
+        continue;
+      }
+      const list = byModule.get(req) ?? [];
+      if (entry.importName.name) {
+        list.push(entry.importName.name);
+      }
+      byModule.set(req, list);
+    }
+  }
+  return [...byModule.entries()].map(([spec, names]) => ({ spec, names }));
 }
 
 function extractPrimitiveMeta(
@@ -280,14 +335,34 @@ function extractPrimitiveMeta(
   firstExportLine: number;
   firstExportColumn: number;
   cleanedSource: string;
+  parsedIgnores: ParsedInlineIgnores;
+  classTokens: LocatedMatch[];
+  twVarShorthandHits: LocatedTokenSpan[];
+  cssSelfDeclaredInStrings: Set<string>;
+  rawImports: RawModuleImportSpec[];
+  rawReExports: RawModuleImportSpec[];
 } {
   const parsed = parseSync(filename, sourceText);
+  const parsedIgnores = parseInlineIgnoresFromComments(lineStarts, parsed.comments);
   const exports = new Set<string>();
   const valuePascalExports = new Set<string>();
   const variants = new Set<string>();
+  const classTokens: LocatedMatch[] = [];
+  const seenClassKeys = new Set<string>();
+  const twVarShorthandHits: LocatedTokenSpan[] = [];
+  const cssSelfDeclaredInStrings = new Set<string>();
+  const rawImports: RawModuleImportSpec[] = [];
   let firstExportLine = 1;
   let firstExportColumn = 1;
   let foundExport = false;
+
+  for (const imp of parsed.module.staticImports) {
+    const { names, allTypeOnly } = collectRuntimeImportNames(imp.entries);
+    if (!allTypeOnly) {
+      rawImports.push({ spec: imp.moduleRequest.value, names });
+    }
+  }
+  const rawReExports = extractRawReExportSpecs(parsed);
 
   for (const exp of parsed.module.staticExports) {
     if (!foundExport) {
@@ -314,14 +389,62 @@ function extractPrimitiveMeta(
   }
 
   const visitor = new Visitor({
-    CallExpression(node) {
-      if (node.callee.type !== "Identifier") {
-        return;
+    TemplateLiteral(node) {
+      const rawText = node.quasis.map((q) => q.value.raw).join(" ");
+      if (rawText.includes("--") && rawText.includes(":")) {
+        collectCssSelfDeclarationsFromText(rawText, cssSelfDeclaredInStrings);
       }
-      if (node.callee.name === "cva") {
-        extractVariantsFromObject(node.arguments[1], variants);
-      } else if (node.callee.name === "tv") {
-        extractVariantsFromObject(node.arguments[0], variants);
+      for (const q of node.quasis) {
+        collectTwVarShorthandInSlice(q.value.raw, q.start + 1, twVarShorthandHits);
+      }
+    },
+    Literal(node) {
+      if (typeof node.value === "string") {
+        if (node.value.includes("var(") && node.value.includes("--") && node.value.includes(":")) {
+          collectCssSelfDeclarationsFromText(node.value, cssSelfDeclaredInStrings);
+        }
+        const rawSlice = sourceText.slice(node.start + 1, Math.max(node.start + 1, node.end - 1));
+        collectTwVarShorthandInSlice(rawSlice, node.start + 1, twVarShorthandHits);
+      }
+    },
+    CallExpression(node) {
+      const calleeName = getCalleeName(node.callee);
+      if (node.callee.type === "Identifier") {
+        if (node.callee.name === "cva") {
+          extractVariantsFromObject(node.arguments[1], variants);
+        } else if (node.callee.name === "tv") {
+          extractVariantsFromObject(node.arguments[0], variants);
+        }
+      }
+      if (
+        calleeName &&
+        (CLASS_HELPER_NAMES.has(calleeName) || VARIANT_HELPER_NAMES.has(calleeName))
+      ) {
+        collectClassTokensFromAstNode(
+          node,
+          lineStarts,
+          parsedIgnores.ignores,
+          seenClassKeys,
+          classTokens,
+          CLASS_HELPER_NAMES.has(calleeName),
+        );
+      }
+    },
+    JSXOpeningElement(node) {
+      for (const attr of node.attributes) {
+        if (attr.type !== "JSXAttribute" || attr.name.type !== "JSXIdentifier") {
+          continue;
+        }
+        if (attr.name.name === "className" || attr.name.name === "class") {
+          collectClassTokensFromAstNode(
+            attr.value,
+            lineStarts,
+            parsedIgnores.ignores,
+            seenClassKeys,
+            classTokens,
+            true,
+          );
+        }
       }
     },
   });
@@ -335,6 +458,12 @@ function extractPrimitiveMeta(
     firstExportLine,
     firstExportColumn,
     cleanedSource: maskSpansPreservingLines(sourceText, parsed.comments),
+    parsedIgnores,
+    classTokens,
+    twVarShorthandHits,
+    cssSelfDeclaredInStrings,
+    rawImports,
+    rawReExports,
   };
 }
 
@@ -342,18 +471,22 @@ export interface PrimitiveScanResult {
   /** Undefined when a file in `uiDir` is not an exported UI component (e.g. `_registry.ts`, `utils.ts`). */
   record?: PrimitiveRecord;
   absPath: string;
+  relPath: string;
+  classTokens: LocatedMatch[];
   definedInlineTokens: string[];
   tokenReferences: TokenReferenceRecord[];
   invalidIgnores: InvalidIgnoreRecord[];
+  rawImports: RawModuleImportSpec[];
+  rawReExports: RawModuleImportSpec[];
 }
 
 /**
- * Scans a file in `uiDir` using oxc-parser, extracting exports, `cva`/`tv` variants,
- * inline custom property definitions, and token references. Skips non-component files (`_*`, helpers).
+ * Scans a file in `uiDir` in a single oxc-parser pass, extracting exports, `cva`/`tv` variants,
+ * class tokens, inter-primitive import specs, inline custom property definitions, and token references.
+ * Skips non-component files (`_*`, helpers) from the primitives table.
  */
 export function scanPrimitiveFile(rootDir: string, absPath: string): PrimitiveScanResult {
   const source = readFileSync(absPath, "utf8");
-  const { ignores, invalid } = parseInlineIgnoresDetailed(source);
   const lineStarts = buildLineIndex(source);
   const relPath = normalizeRelPath(rootDir, absPath);
   const name = path.basename(absPath, path.extname(absPath));
@@ -364,14 +497,22 @@ export function scanPrimitiveFile(rootDir: string, absPath: string): PrimitiveSc
     firstExportLine,
     firstExportColumn,
     cleanedSource,
+    parsedIgnores,
+    classTokens,
+    twVarShorthandHits,
+    cssSelfDeclaredInStrings,
+    rawImports,
+    rawReExports,
   } = extractPrimitiveMeta(source, absPath, lineStarts);
+  const { ignores, invalid } = parsedIgnores;
   const definedInlineTokens = extractInlineTokenAssignments(cleanedSource);
   const tokenReferences = extractSourceTokenReferences(
     cleanedSource,
     relPath,
     lineStarts,
     ignores,
-    new Set(),
+    cssSelfDeclaredInStrings,
+    twVarShorthandHits,
   );
   const invalidIgnores: InvalidIgnoreRecord[] = invalid.map((inv) => ({
     file: relPath,
@@ -388,14 +529,19 @@ export function scanPrimitiveFile(rootDir: string, absPath: string): PrimitiveSc
   if (isSkippedName || !hasComponentExport) {
     return {
       absPath,
+      relPath,
+      classTokens,
       definedInlineTokens,
       tokenReferences,
       invalidIgnores,
+      rawImports,
+      rawReExports,
     };
   }
 
   return {
     absPath,
+    relPath,
     record: {
       name,
       file: relPath,
@@ -405,41 +551,35 @@ export function scanPrimitiveFile(rootDir: string, absPath: string): PrimitiveSc
       variants,
       usageCount: 0,
     },
+    classTokens,
     definedInlineTokens,
     tokenReferences,
     invalidIgnores,
+    rawImports,
+    rawReExports,
   };
 }
 
 /**
- * Scans a UI primitive file solely for its runtime imports/re-exports of sibling primitives
- * so inter-primitive dependencies (e.g. `sidebar` -> `skeleton`) are tracked in the usage graph.
+ * Resolves inter-primitive dependencies (e.g. `sidebar` -> `skeleton`) from pre-extracted
+ * static imports and re-exports without re-reading or re-parsing files from disk.
  */
-export function scanPrimitiveInternalImports(absPath: string, ctx: UiImportContext): string[] {
-  const source = readFileSync(absPath, "utf8");
-  const parsed = parseSync(absPath, source);
+export function resolvePrimitiveInternalImports(
+  rawImports: readonly RawModuleImportSpec[],
+  rawReExports: readonly RawModuleImportSpec[],
+  absPath: string,
+  selfName: string,
+  ctx: UiImportContext,
+): string[] {
   const uiImports = new Set<string>();
-  const selfName = path.basename(absPath, path.extname(absPath));
-
-  for (const imp of parsed.module.staticImports) {
-    const { names, allTypeOnly } = collectRuntimeImportNames(imp.entries);
-    if (allTypeOnly) {
-      continue;
-    }
-    for (const prim of resolveUiPrimitivesFromImport(
-      imp.moduleRequest.value,
-      names,
-      absPath,
-      ctx,
-    )) {
+  for (const entry of [...rawImports, ...rawReExports]) {
+    for (const prim of resolveUiPrimitivesFromImport(entry.spec, entry.names, absPath, ctx)) {
       if (prim !== selfName) {
         uiImports.add(prim);
       }
     }
   }
-  recordReExportedUiPrimitives(parsed, absPath, ctx, uiImports);
   uiImports.delete(selfName);
-
   return [...uiImports].toSorted();
 }
 
@@ -470,7 +610,6 @@ export interface FileScanContribution {
   classTokens: LocatedMatch[];
   tokenReferences: TokenReferenceRecord[];
   definedInlineTokens: string[];
-  fileDefinedTokens: string[];
   invalidIgnores: InvalidIgnoreRecord[];
   ignoredGodView: boolean;
   ignoredStateSoup: boolean;
@@ -514,6 +653,7 @@ function extractSourceTokenReferences(
   lineStarts: readonly number[],
   ignores: InlineIgnoreMap,
   cssSelfDeclaredInStrings: ReadonlySet<string>,
+  astTwVarShorthandHits?: readonly LocatedTokenSpan[],
 ): TokenReferenceRecord[] {
   const byToken = new Map<string, SourceLocation[]>();
   const seenOffsets = new Set<string>();
@@ -543,11 +683,17 @@ function extractSourceTokenReferences(
       pushRef(token, start, start + match[0].length);
     }
   }
-  for (const match of cleanedSource.matchAll(TW_V4_VAR_SHORTHAND_REGEX)) {
-    const token = match[1];
-    if (token) {
-      const start = match.index ?? 0;
-      pushRef(token, start, start + match[0].length);
+  if (astTwVarShorthandHits !== undefined) {
+    for (const hit of astTwVarShorthandHits) {
+      pushRef(hit.token, hit.startOffset, hit.endOffset);
+    }
+  } else {
+    for (const match of cleanedSource.matchAll(TW_V4_VAR_SHORTHAND_REGEX)) {
+      const token = match[1];
+      if (token) {
+        const start = match.index ?? 0;
+        pushRef(token, start, start + match[0].length);
+      }
     }
   }
 
@@ -646,9 +792,109 @@ function getCalleeName(callee: unknown): string | undefined {
   return undefined;
 }
 
+function getObjectPropertyKeyName(prop: Record<string, unknown>): string | undefined {
+  if (prop["type"] !== "Property" || prop["computed"] === true) {
+    return undefined;
+  }
+  const key = prop["key"] as { type?: string; name?: string; value?: unknown } | undefined;
+  if (key?.type === "Identifier" && typeof key.name === "string") {
+    return key.name;
+  }
+  if (key?.type === "Literal" && typeof key.value === "string") {
+    return key.value;
+  }
+  return undefined;
+}
+
+/**
+ * Extracts only actual class-list nodes from `cva(...)` / `tv(...)` configuration objects,
+ * deliberately skipping `defaultVariants` and `compoundVariants` variant-matcher keys so
+ * variant names like `"text-only"` or `"bg-subtle"` never become false-positive utilities.
+ */
+function collectClassTokensFromVariantConfig(
+  configNode: unknown,
+  isTv: boolean,
+  lineStarts: readonly number[],
+  ignores: InlineIgnoreMap,
+  seenKeys: Set<string>,
+  out: LocatedMatch[],
+): void {
+  const obj = unwrapTsExpression(configNode);
+  if (!obj || obj["type"] !== "ObjectExpression" || !Array.isArray(obj["properties"])) {
+    return;
+  }
+
+  for (const rawProp of obj["properties"] as Array<Record<string, unknown>>) {
+    const propName = getObjectPropertyKeyName(rawProp);
+    const val = unwrapTsExpression(rawProp["value"]);
+    if (!propName || !val) {
+      continue;
+    }
+
+    if (isTv && (propName === "base" || propName === "slots")) {
+      collectClassTokensFromAstNode(val, lineStarts, ignores, seenKeys, out, false);
+      continue;
+    }
+
+    if (
+      propName === "variants" &&
+      val["type"] === "ObjectExpression" &&
+      Array.isArray(val["properties"])
+    ) {
+      for (const rawGroup of val["properties"] as Array<Record<string, unknown>>) {
+        const groupVal = unwrapTsExpression(rawGroup["value"]);
+        if (
+          !groupVal ||
+          groupVal["type"] !== "ObjectExpression" ||
+          !Array.isArray(groupVal["properties"])
+        ) {
+          continue;
+        }
+        for (const rawOption of groupVal["properties"] as Array<Record<string, unknown>>) {
+          collectClassTokensFromAstNode(
+            rawOption["value"],
+            lineStarts,
+            ignores,
+            seenKeys,
+            out,
+            false,
+          );
+        }
+      }
+      continue;
+    }
+
+    if (
+      (propName === "compoundVariants" || (isTv && propName === "compoundSlots")) &&
+      val["type"] === "ArrayExpression" &&
+      Array.isArray(val["elements"])
+    ) {
+      for (const rawEl of val["elements"]) {
+        const el = unwrapTsExpression(rawEl);
+        if (!el || el["type"] !== "ObjectExpression" || !Array.isArray(el["properties"])) {
+          continue;
+        }
+        for (const entryProp of el["properties"] as Array<Record<string, unknown>>) {
+          const entryKey = getObjectPropertyKeyName(entryProp);
+          if (entryKey === "class" || entryKey === "className") {
+            collectClassTokensFromAstNode(
+              entryProp["value"],
+              lineStarts,
+              ignores,
+              seenKeys,
+              out,
+              false,
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
 function collectClassTokensFromAstNode(
   node: unknown,
-  utf8LineStarts: readonly number[],
+  lineStarts: readonly number[],
   ignores: InlineIgnoreMap,
   seenKeys: Set<string>,
   out: LocatedMatch[],
@@ -662,14 +908,14 @@ function collectClassTokensFromAstNode(
   const start = typeof ast["start"] === "number" ? ast["start"] : 0;
 
   if (type === "Literal" && typeof ast["value"] === "string") {
-    pushClassTokensFromString(ast["value"], start + 1, utf8LineStarts, ignores, seenKeys, out);
+    pushClassTokensFromString(ast["value"], start + 1, lineStarts, ignores, seenKeys, out);
     return;
   }
 
   if (type === "JSXExpressionContainer") {
     collectClassTokensFromAstNode(
       ast["expression"],
-      utf8LineStarts,
+      lineStarts,
       ignores,
       seenKeys,
       out,
@@ -684,10 +930,11 @@ function collectClassTokensFromAstNode(
       for (const q of quasis) {
         const quasi = q as { start?: number; value?: { raw?: string } };
         if (typeof quasi.value?.raw === "string") {
+          // Every oxc-parser TemplateElement starts with its opening `` ` `` or `}` delimiter
           pushClassTokensFromString(
             quasi.value.raw,
-            quasi.start ?? start,
-            utf8LineStarts,
+            (quasi.start ?? start) + 1,
+            lineStarts,
             ignores,
             seenKeys,
             out,
@@ -700,7 +947,7 @@ function collectClassTokensFromAstNode(
       for (const expr of expressions) {
         collectClassTokensFromAstNode(
           expr,
-          utf8LineStarts,
+          lineStarts,
           ignores,
           seenKeys,
           out,
@@ -714,7 +961,7 @@ function collectClassTokensFromAstNode(
   if (type === "ConditionalExpression") {
     collectClassTokensFromAstNode(
       ast["consequent"],
-      utf8LineStarts,
+      lineStarts,
       ignores,
       seenKeys,
       out,
@@ -722,7 +969,7 @@ function collectClassTokensFromAstNode(
     );
     collectClassTokensFromAstNode(
       ast["alternate"],
-      utf8LineStarts,
+      lineStarts,
       ignores,
       seenKeys,
       out,
@@ -739,7 +986,7 @@ function collectClassTokensFromAstNode(
   ) {
     collectClassTokensFromAstNode(
       ast["expression"],
-      utf8LineStarts,
+      lineStarts,
       ignores,
       seenKeys,
       out,
@@ -754,7 +1001,7 @@ function collectClassTokensFromAstNode(
     if (operator !== "&&") {
       collectClassTokensFromAstNode(
         ast["left"],
-        utf8LineStarts,
+        lineStarts,
         ignores,
         seenKeys,
         out,
@@ -763,7 +1010,7 @@ function collectClassTokensFromAstNode(
     }
     collectClassTokensFromAstNode(
       ast["right"],
-      utf8LineStarts,
+      lineStarts,
       ignores,
       seenKeys,
       out,
@@ -777,7 +1024,7 @@ function collectClassTokensFromAstNode(
     if (ast["operator"] === "+") {
       collectClassTokensFromAstNode(
         ast["left"],
-        utf8LineStarts,
+        lineStarts,
         ignores,
         seenKeys,
         out,
@@ -785,7 +1032,7 @@ function collectClassTokensFromAstNode(
       );
       collectClassTokensFromAstNode(
         ast["right"],
-        utf8LineStarts,
+        lineStarts,
         ignores,
         seenKeys,
         out,
@@ -799,14 +1046,7 @@ function collectClassTokensFromAstNode(
     const elements = ast["elements"];
     if (Array.isArray(elements)) {
       for (const el of elements) {
-        collectClassTokensFromAstNode(
-          el,
-          utf8LineStarts,
-          ignores,
-          seenKeys,
-          out,
-          objectKeysAreClasses,
-        );
+        collectClassTokensFromAstNode(el, lineStarts, ignores, seenKeys, out, objectKeysAreClasses);
       }
     }
     return;
@@ -830,7 +1070,7 @@ function collectClassTokensFromAstNode(
           pushClassTokensFromString(
             key.value,
             (key.start ?? start) + 1,
-            utf8LineStarts,
+            lineStarts,
             ignores,
             seenKeys,
             out,
@@ -843,14 +1083,14 @@ function collectClassTokensFromAstNode(
           pushClassTokensFromString(
             key.name,
             key.start ?? start,
-            utf8LineStarts,
+            lineStarts,
             ignores,
             seenKeys,
             out,
           );
         }
       } else {
-        collectClassTokensFromAstNode(prop["value"], utf8LineStarts, ignores, seenKeys, out, false);
+        collectClassTokensFromAstNode(prop["value"], lineStarts, ignores, seenKeys, out, false);
       }
     }
     return;
@@ -864,11 +1104,18 @@ function collectClassTokensFromAstNode(
     }
     if (calleeName && CLASS_HELPER_NAMES.has(calleeName)) {
       for (const arg of args) {
-        collectClassTokensFromAstNode(arg, utf8LineStarts, ignores, seenKeys, out, true);
+        collectClassTokensFromAstNode(arg, lineStarts, ignores, seenKeys, out, true);
       }
-    } else if (calleeName && VARIANT_HELPER_NAMES.has(calleeName)) {
-      for (const arg of args) {
-        collectClassTokensFromAstNode(arg, utf8LineStarts, ignores, seenKeys, out, false);
+    } else if (calleeName === "cva") {
+      if (args[0]) {
+        collectClassTokensFromAstNode(args[0], lineStarts, ignores, seenKeys, out, false);
+      }
+      if (args[1]) {
+        collectClassTokensFromVariantConfig(args[1], false, lineStarts, ignores, seenKeys, out);
+      }
+    } else if (calleeName === "tv") {
+      if (args[0]) {
+        collectClassTokensFromVariantConfig(args[0], true, lineStarts, ignores, seenKeys, out);
       }
     }
   }
@@ -907,7 +1154,7 @@ function unwrapReactComponentFn(node: unknown): Record<string, unknown> | undefi
 
 function countUseStatesInFunctionBody(
   bodyNode: unknown,
-  utf8LineStarts: readonly number[],
+  lineStarts: readonly number[],
 ): { count: number; firstLine: number | undefined; firstColumn: number | undefined } {
   let count = 0;
   let firstLine: number | undefined;
@@ -936,7 +1183,7 @@ function countUseStatesInFunctionBody(
     if (type === "CallExpression" && getCalleeName(ast["callee"]) === "useState") {
       count += 1;
       if (firstLine === undefined && typeof ast["start"] === "number") {
-        const pos = offsetToPosition(utf8LineStarts, ast["start"]);
+        const pos = offsetToPosition(lineStarts, ast["start"]);
         firstLine = pos.line;
         firstColumn = pos.column;
       }
@@ -966,7 +1213,7 @@ function isPascalCaseName(name: string | undefined): boolean {
  */
 function measurePerComponentUseState(
   program: unknown,
-  utf8LineStarts: readonly number[],
+  lineStarts: readonly number[],
   ignores: InlineIgnoreMap,
 ): { maxCount: number; firstLine?: number; firstColumn?: number; ignored: boolean } {
   const prog = program as { body?: Array<Record<string, unknown>> };
@@ -979,7 +1226,7 @@ function measurePerComponentUseState(
   const inspectStatement = (stmt: Record<string, unknown>, isDefaultExport: boolean): void => {
     const type = stmt["type"];
     const start = typeof stmt["start"] === "number" ? stmt["start"] : 0;
-    const declLine = offsetToLine(utf8LineStarts, start);
+    const declLine = offsetToLine(lineStarts, start);
 
     if (type === "ExportNamedDeclaration" && stmt["declaration"]) {
       inspectStatement(stmt["declaration"] as Record<string, unknown>, false);
@@ -1031,7 +1278,7 @@ function measurePerComponentUseState(
   for (const comp of components) {
     const { count, firstLine, firstColumn } = countUseStatesInFunctionBody(
       comp.fn["body"],
-      utf8LineStarts,
+      lineStarts,
     );
     if (count === 0) {
       continue;
@@ -1262,15 +1509,41 @@ function recordReExportedUiPrimitives(
   }
 }
 
+function mergeInlineIgnores(
+  a: ParsedInlineIgnores,
+  b: ParsedInlineIgnores,
+  lineOffsetB: number,
+): ParsedInlineIgnores {
+  const ignores = new Map<number, Set<string>>();
+  for (const [line, rules] of a.ignores) {
+    ignores.set(line, new Set(rules));
+  }
+  for (const [line, rules] of b.ignores) {
+    const shifted = line + lineOffsetB;
+    const existing = ignores.get(shifted) ?? new Set<string>();
+    for (const rule of rules) {
+      existing.add(rule);
+    }
+    ignores.set(shifted, existing);
+  }
+  const invalid = [
+    ...a.invalid,
+    ...b.invalid.map((inv) => ({
+      ...inv,
+      line: inv.line + lineOffsetB,
+    })),
+  ];
+  return { ignores, invalid };
+}
+
 /**
  * Scans a business source file (.ts/.tsx/.js/.jsx/.astro) with oxc-parser,
- * UTF-8 accurate AST line mapping, AST-based class extraction, barrel/alias UI import
+ * UTF-16 accurate AST line/column mapping, AST-based class extraction, barrel/alias UI import
  * resolution (excluding type-only imports), per-component `useState` measurement,
- * and reasoned inline ignores.
+ * and comment-only reasoned inline ignores.
  */
 export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanContribution {
   const source = readFileSync(absPath, "utf8");
-  const { ignores, invalid } = parseInlineIgnoresDetailed(source);
   const lineStarts = buildLineIndex(source);
   const relPath = normalizeRelPath(ctx.rootDir, absPath);
   const lines = source.length === 0 ? 0 : lineStarts.length;
@@ -1291,6 +1564,8 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
   const extraDefinedInlineTokens = new Set<string>();
   const fileDefinedTokens = new Set<string>();
   const cssSelfDeclaredInStrings = new Set<string>();
+  let astTwVarShorthandHits: LocatedTokenSpan[] | undefined;
+  let parsedIgnores: ParsedInlineIgnores = { ignores: new Map(), invalid: [] };
   let cleanedForArb: string;
 
   const recordRawTag = (tag: string, startOffset: number, endOffset: number, hint?: RawTagHint) => {
@@ -1298,7 +1573,7 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
       return;
     }
     const loc = spanToLocation(relPath, lineStarts, startOffset, endOffset);
-    if (isRuleIgnoredAtLine(ignores, loc.line, "kanon/shadow-ui")) {
+    if (isRuleIgnoredAtLine(parsedIgnores.ignores, loc.line, "kanon/shadow-ui")) {
       return;
     }
     rawInteractiveTags[tag] = (rawInteractiveTags[tag] ?? 0) + 1;
@@ -1317,6 +1592,7 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
   if (isAstro) {
     const { frontmatter, template, templateOffset } = splitAstroFile(source);
     let cleanedFrontmatter = source.slice(0, templateOffset);
+    let frontmatterIgnores: ParsedInlineIgnores = { ignores: new Map(), invalid: [] };
     if (frontmatter.trim().length > 0) {
       const parsed = parseSync(`${absPath}.ts`, frontmatter);
       for (const imp of parsed.module.staticImports) {
@@ -1336,11 +1612,16 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
       recordReExportedUiPrimitives(parsed, absPath, ctx, uiImports);
       const fmOffset = source.indexOf(frontmatter);
       const shiftedComments = parsed.comments.map((c) => ({
+        value: c.value,
         start: fmOffset + c.start,
         end: fmOffset + c.end,
       }));
+      frontmatterIgnores = parseInlineIgnoresFromComments(lineStarts, shiftedComments);
       cleanedFrontmatter = maskSpansPreservingLines(cleanedFrontmatter, shiftedComments);
     }
+    const templateLineOffset = offsetToLine(lineStarts, templateOffset) - 1;
+    const templateIgnores = parseInlineIgnoresDetailed(template);
+    parsedIgnores = mergeInlineIgnores(frontmatterIgnores, templateIgnores, templateLineOffset);
     const cleanedTemplate = stripHtmlCommentsPreservingLines(
       stripCommentsPreservingLines(template, false),
     );
@@ -1367,13 +1648,15 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
         cleanedTemplate,
         templateOffset,
         lineStarts,
-        ignores,
+        parsedIgnores.ignores,
         seenClassKeys,
       ),
     );
     cleanedForArb = `${cleanedFrontmatter}${cleanedTemplate}`;
   } else {
     const parsed = parseSync(absPath, source);
+    parsedIgnores = parseInlineIgnoresFromComments(lineStarts, parsed.comments);
+    astTwVarShorthandHits = [];
     const chartContainerNames = new Set<string>(["ChartContainer"]);
     const chartConfigTypeNames = new Set<string>(["ChartConfig"]);
 
@@ -1412,7 +1695,11 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
     recordReExportedUiPrimitives(parsed, absPath, ctx, uiImports);
 
     if (isJsxUiFile) {
-      const stateStats = measurePerComponentUseState(parsed.program, lineStarts, ignores);
+      const stateStats = measurePerComponentUseState(
+        parsed.program,
+        lineStarts,
+        parsedIgnores.ignores,
+      );
       useStateCount = stateStats.maxCount;
       firstUseStateLine = stateStats.firstLine;
       firstUseStateColumn = stateStats.firstColumn;
@@ -1421,6 +1708,7 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
 
     const localObjectKeys = new Map<string, string[]>();
     const pendingChartConfigIds = new Set<string>();
+    const twHits = astTwVarShorthandHits;
 
     const registerChartKeys = (keys: readonly string[]) => {
       for (const k of keys) {
@@ -1459,15 +1747,21 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
         if (rawText.includes("--") && rawText.includes(":")) {
           collectCssSelfDeclarationsFromText(rawText, cssSelfDeclaredInStrings);
         }
+        for (const q of node.quasis) {
+          collectTwVarShorthandInSlice(q.value.raw, q.start + 1, twHits);
+        }
       },
       Literal(node) {
-        if (
-          typeof node.value === "string" &&
-          node.value.includes("var(") &&
-          node.value.includes("--") &&
-          node.value.includes(":")
-        ) {
-          collectCssSelfDeclarationsFromText(node.value, cssSelfDeclaredInStrings);
+        if (typeof node.value === "string") {
+          if (
+            node.value.includes("var(") &&
+            node.value.includes("--") &&
+            node.value.includes(":")
+          ) {
+            collectCssSelfDeclarationsFromText(node.value, cssSelfDeclaredInStrings);
+          }
+          const rawSlice = source.slice(node.start + 1, Math.max(node.start + 1, node.end - 1));
+          collectTwVarShorthandInSlice(rawSlice, node.start + 1, twHits);
         }
       },
       CallExpression(node) {
@@ -1479,7 +1773,7 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
           collectClassTokensFromAstNode(
             node,
             lineStarts,
-            ignores,
+            parsedIgnores.ignores,
             seenClassKeys,
             classTokens,
             CLASS_HELPER_NAMES.has(calleeName),
@@ -1527,10 +1821,27 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
           if (attr.name.name === "style") {
             inlineStyleCount += 1;
           } else if (attr.name.name === "className" || attr.name.name === "class") {
+            // Avoid redundant traversal when the expression is a direct cn()/cva()/tv() call
+            // already visited by the CallExpression visitor above.
+            const rawVal = attr.value as unknown as Record<string, unknown> | null;
+            const innerExpr =
+              rawVal?.["type"] === "JSXExpressionContainer"
+                ? unwrapTsExpression(rawVal["expression"])
+                : undefined;
+            const directCallee =
+              innerExpr?.["type"] === "CallExpression"
+                ? getCalleeName(innerExpr["callee"])
+                : undefined;
+            if (
+              directCallee &&
+              (CLASS_HELPER_NAMES.has(directCallee) || VARIANT_HELPER_NAMES.has(directCallee))
+            ) {
+              continue;
+            }
             collectClassTokensFromAstNode(
               attr.value,
               lineStarts,
-              ignores,
+              parsedIgnores.ignores,
               seenClassKeys,
               classTokens,
               true,
@@ -1551,6 +1862,8 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
     // Use oxc-parser's exact comment spans so JSX apostrophes and JS regex literals never break masking
     cleanedForArb = maskSpansPreservingLines(source, parsed.comments);
   }
+
+  const { ignores, invalid } = parsedIgnores;
 
   const arbitraryValues: LocatedMatch[] = [];
   for (const match of cleanedForArb.matchAll(ARBITRARY_TW_REGEX)) {
@@ -1586,6 +1899,7 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
     lineStarts,
     ignores,
     cssSelfDeclaredInStrings,
+    astTwVarShorthandHits,
   );
   const tokenReferences =
     fileDefinedTokens.size > 0
@@ -1613,7 +1927,6 @@ export function scanSourceFile(absPath: string, ctx: UiImportContext): FileScanC
     classTokens,
     tokenReferences,
     definedInlineTokens,
-    fileDefinedTokens: [...fileDefinedTokens],
     invalidIgnores,
     ignoredGodView: isGodViewIgnoredInHeader(source, ignores),
     ignoredStateSoup,

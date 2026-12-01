@@ -92,12 +92,16 @@ function buildRegion(loc: {
   endLine?: number | undefined;
   endColumn?: number | undefined;
 }): SarifRegion {
-  return {
-    startLine: loc.line,
-    startColumn: loc.column ?? 1,
-    ...(loc.endLine !== undefined ? { endLine: loc.endLine } : {}),
-    ...(loc.endColumn !== undefined ? { endColumn: loc.endColumn } : {}),
-  };
+  const startLine = Math.max(1, loc.line);
+  const startColumn = Math.max(1, loc.column ?? 1);
+  const region: SarifRegion = { startLine, startColumn };
+  if (loc.endLine !== undefined && loc.endLine >= startLine) {
+    region.endLine = loc.endLine;
+    if (loc.endColumn !== undefined && (loc.endLine > startLine || loc.endColumn > startColumn)) {
+      region.endColumn = loc.endColumn;
+    }
+  }
+  return region;
 }
 
 function normalizeSarifUri(file: string, reportRoot: string, repoRoot?: string): string {

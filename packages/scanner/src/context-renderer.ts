@@ -139,7 +139,7 @@ export function renderContextMarkdown(
       "| :--- | :--- | :--- | :--- | ---: |",
     );
     for (const prim of inventory.primitives) {
-      const importPath = resolvePrimitiveImportPath(prim.file, config);
+      const importPath = prim.importSpecifier ?? resolvePrimitiveImportPath(prim.file, config);
       const expStr = prim.exports.length > 0 ? escapeCell(prim.exports.join(", ")) : "-";
       const varStr = prim.variants.length > 0 ? escapeCell(prim.variants.join(", ")) : "-";
       lines.push(

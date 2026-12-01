@@ -24,6 +24,7 @@ const COUNT_TRACKED_RULES = new Set([
   "kanon/undefined-utility",
   "kanon/repeated-arbitrary-value",
   "kanon/shadow-ui",
+  "kanon/invalid-ignore",
 ]);
 
 function createLineReader(rootDir: string | undefined): (relFile: string) => string[] | undefined {
@@ -66,16 +67,18 @@ function computeLocationKeys(
     const lines = readLines(loc.file);
     const rawLine = lines?.[loc.line - 1];
     if (rawLine !== undefined) {
+      const normalizedLine = rawLine.trim().replace(/\s+/g, " ");
       const hasInlineSpan =
         loc.column !== undefined &&
         loc.endColumn !== undefined &&
         (loc.endLine === undefined || loc.endLine === loc.line) &&
         loc.endColumn > loc.column;
-      const snippet = hasInlineSpan
-        ? rawLine.slice((loc.column ?? 1) - 1, (loc.endColumn ?? 1) - 1)
-        : rawLine;
-      const normalized = snippet.trim().replace(/\s+/g, " ");
-      const hash = createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+      // Always include surrounding normalized line context so identical tokens on different lines
+      // stay distinguishable when new occurrences are inserted above baselined lines.
+      const material = hasInlineSpan
+        ? `${normalizedLine}\0${rawLine.slice((loc.column ?? 1) - 1, (loc.endColumn ?? 1) - 1).trim()}`
+        : normalizedLine;
+      const hash = createHash("sha256").update(material).digest("hex").slice(0, 12);
       return `${loc.file}::${hash}#${idxOnLine}`;
     }
     return `${loc.file}::L${loc.line}#${idxOnLine}`;
@@ -153,6 +156,30 @@ export function createBaseline(
   };
 }
 
+function withPrimaryLocation(diag: Diagnostic, loc: SourceLocation): Diagnostic {
+  const next: Diagnostic = {
+    ...diag,
+    file: loc.file,
+    line: loc.line,
+  };
+  if (loc.column !== undefined) {
+    next.column = loc.column;
+  } else {
+    delete next.column;
+  }
+  if (loc.endLine !== undefined) {
+    next.endLine = loc.endLine;
+  } else {
+    delete next.endLine;
+  }
+  if (loc.endColumn !== undefined) {
+    next.endColumn = loc.endColumn;
+  } else {
+    delete next.endColumn;
+  }
+  return next;
+}
+
 /**
  * Partitions diagnostics against a frozen baseline so legacy repos only fail CI on new drift
  * or regressions exceeding frozen high-water marks.
@@ -197,10 +224,9 @@ export function applyBaseline(
                 .filter((loc): loc is NonNullable<typeof loc> => loc !== undefined)
             : d.locations;
         const firstNew = alignedLocations?.[0];
+        const base = firstNew ? withPrimaryLocation(d, firstNew) : d;
         const regressed: Diagnostic = {
-          ...d,
-          line: firstNew?.line ?? d.line,
-          ...(firstNew?.column !== undefined ? { column: firstNew.column } : {}),
+          ...base,
           items: newItems,
           ...(alignedLocations
             ? { locations: alignedLocations, newLocations: alignedLocations }
@@ -232,10 +258,9 @@ export function applyBaseline(
             ? diffNewLocations(currentLocations, currentKeys, entry.locationKeys, delta)
             : [];
         const firstNew = newLocations[0];
+        const base = firstNew ? withPrimaryLocation(d, firstNew) : d;
         const regressed: Diagnostic = {
-          ...d,
-          ...(firstNew ? { file: firstNew.file, line: firstNew.line } : {}),
-          ...(firstNew?.column !== undefined ? { column: firstNew.column } : {}),
+          ...base,
           ...(newLocations.length > 0 ? { newLocations } : {}),
           regression: {
             baselined: entry.count,

@@ -77,7 +77,8 @@ export function spanToLocation(
 
 /**
  * Masks exact `{ start, end }` UTF-16 spans (e.g. `oxc-parser` `parsed.comments`) with spaces
- * while preserving every `\r`/`\n` newline so regex offsets map 1-to-1 to exact lines.
+ * while preserving every `\r`/`\n` newline and exact UTF-16 string length (including astral
+ * surrogate pairs such as emojis) so regex offsets map 1-to-1 to exact lines and columns.
  */
 export function maskSpansPreservingLines(
   source: string,
@@ -86,18 +87,45 @@ export function maskSpansPreservingLines(
   if (spans.length === 0) {
     return source;
   }
-  const chars = [...source];
+  const len = source.length;
+  const clamped: Array<{ start: number; end: number }> = [];
   for (const span of spans) {
-    const start = Math.max(0, Math.min(source.length, span.start));
-    const end = Math.max(start, Math.min(source.length, span.end));
-    for (let i = start; i < end; i += 1) {
-      const ch = chars[i];
-      if (ch !== "\n" && ch !== "\r") {
-        chars[i] = " ";
-      }
+    const start = Math.max(0, Math.min(len, span.start));
+    const end = Math.max(start, Math.min(len, span.end));
+    if (end > start) {
+      clamped.push({ start, end });
     }
   }
-  return chars.join("");
+  if (clamped.length === 0) {
+    return source;
+  }
+
+  clamped.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: Array<{ start: number; end: number }> = [];
+  for (const cur of clamped) {
+    const prev = merged[merged.length - 1];
+    if (prev && cur.start <= prev.end) {
+      prev.end = Math.max(prev.end, cur.end);
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const span of merged) {
+    if (span.start > cursor) {
+      parts.push(source.slice(cursor, span.start));
+    }
+    // Without the `/u` flag, `/[^\r\n]/g` replaces each UTF-16 code unit with one space,
+    // keeping surrogate-pair lengths and all downstream UTF-16 offsets strictly identical.
+    parts.push(source.slice(span.start, span.end).replace(/[^\r\n]/g, " "));
+    cursor = span.end;
+  }
+  if (cursor < len) {
+    parts.push(source.slice(cursor));
+  }
+  return parts.join("");
 }
 
 /**

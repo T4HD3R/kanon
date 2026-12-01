@@ -44,15 +44,11 @@ const BUILTIN_EXTERNAL_TOKEN_PREFIXES = [
   "--active-tab-",
 ];
 
-// Exact verified Base UI / Floating UI / Sonner / Tailwind core runtime CSS custom properties.
-// Tailwind v4 default `@theme` tokens flow through `css-scanner.ts` so `@theme { --<ns>-*: initial; }`
-// resets are faithfully honored.
+// Exact verified Base UI / Floating UI / Sonner runtime CSS custom properties.
+// Tailwind v4 default `@theme` tokens (`--spacing`, `--color-black`, `--color-white`,
+// `--default-font-family`, etc.) flow exclusively through `css-scanner.ts` so
+// `@theme { --*: initial; }` and `@import "tailwindcss" theme(none);` are faithfully honored.
 const BUILTIN_EXTERNAL_TOKENS = new Set([
-  "--color-black",
-  "--color-white",
-  "--spacing",
-  "--default-font-family",
-  "--default-mono-font-family",
   // Base UI / Floating UI anchor & transform runtime vars
   "--anchor-width",
   "--anchor-height",
@@ -115,34 +111,49 @@ function levenshtein(a: string, b: string): number {
   return prev[n] ?? Math.max(m, n);
 }
 
-function findNearestTokens(
-  missing: string,
+function findNearestTokensMulti(
+  missingList: readonly string[],
   candidatesPool: ReadonlySet<string>,
+  cache: Map<string, string[]>,
   maxResults = 5,
 ): string[] {
-  const needle = missing.toLowerCase();
-  const nsMatch = /^(--[a-z0-9]+-)/.exec(needle);
-  const namespace = nsMatch?.[1];
-  const scored: Array<{ token: string; score: number }> = [];
+  const cacheKey = missingList.join("|");
+  const cached = cache.get(cacheKey);
+  if (cached) {
+    return cached;
+  }
 
-  for (const candidate of candidatesPool) {
-    const lower = candidate.toLowerCase();
-    const dist = levenshtein(needle, lower);
-    const sameNs =
-      (namespace !== undefined && lower.startsWith(namespace)) ||
-      needle.startsWith(`${lower}-`) ||
-      lower.startsWith(`${needle}-`);
+  const bestScoreByToken = new Map<string, number>();
+
+  for (const missing of missingList) {
+    const needle = missing.toLowerCase();
+    const nsMatch = /^(--[a-z0-9]+-)/.exec(needle);
+    const namespace = nsMatch?.[1];
     const maxAllowed = Math.max(3, Math.floor(needle.length * 0.45));
-    if (dist <= maxAllowed || (sameNs && dist <= maxAllowed + 4)) {
-      const bonus = sameNs ? -3 : 0;
-      scored.push({ token: candidate, score: dist + bonus });
+
+    for (const candidate of candidatesPool) {
+      const lower = candidate.toLowerCase();
+      const dist = levenshtein(needle, lower);
+      const sameNs =
+        (namespace !== undefined && lower.startsWith(namespace)) ||
+        needle.startsWith(`${lower}-`) ||
+        lower.startsWith(`${needle}-`);
+      if (dist <= maxAllowed || (sameNs && dist <= maxAllowed + 4)) {
+        const score = dist + (sameNs ? -3 : 0);
+        const prev = bestScoreByToken.get(candidate);
+        if (prev === undefined || score < prev) {
+          bestScoreByToken.set(candidate, score);
+        }
+      }
     }
   }
 
-  return scored
-    .toSorted((a, b) => a.score - b.score || a.token.localeCompare(b.token))
+  const result = [...bestScoreByToken.entries()]
+    .toSorted(([tokA, scoreA], [tokB, scoreB]) => scoreA - scoreB || tokA.localeCompare(tokB))
     .slice(0, maxResults)
-    .map((s) => s.token);
+    .map(([token]) => token);
+  cache.set(cacheKey, result);
+  return result;
 }
 
 export function matchShadowPrimitive(
@@ -184,39 +195,101 @@ function pickPrimaryComponentExport(exports: readonly string[], fallbackName: st
   return pascal ?? fallbackName;
 }
 
+function pickMatchingExport(
+  exports: readonly string[],
+  preferredNames: readonly string[],
+  fallbackPattern?: RegExp,
+): string | undefined {
+  for (const preferred of preferredNames) {
+    if (exports.includes(preferred)) {
+      return preferred;
+    }
+  }
+  if (fallbackPattern) {
+    return exports.find((e) => /^[A-Z][a-zA-Z0-9]*$/.test(e) && fallbackPattern.test(e));
+  }
+  return undefined;
+}
+
 function selectButtonReplacement(
   hint: RawTagHint | undefined,
   installed: ReadonlySet<string>,
   primitiveByName: ReadonlyMap<string, PrimitiveRecord>,
   config: Pick<KanonConfig, "uiDir" | "uiImportAliases">,
 ): { componentName: string; importSource: string } {
-  const resolveFor = (primName: string, preferredSymbol: string) => {
+  const resolveImport = (primName: string) => {
     const prim = primitiveByName.get(primName);
-    const importSource =
+    return (
       prim?.importSpecifier ??
-      resolvePrimitiveImportPath(prim?.file ?? `${config.uiDir}/${primName}.tsx`, config);
-    return { componentName: preferredSymbol, importSource };
+      resolvePrimitiveImportPath(prim?.file ?? `${config.uiDir}/${primName}.tsx`, config)
+    );
   };
 
   if (hint === "toggle" && installed.has("toggle-group")) {
-    return resolveFor("toggle-group", "ToggleGroupItem");
+    const prim = primitiveByName.get("toggle-group");
+    const sym = pickMatchingExport(
+      prim?.exports ?? [],
+      ["ToggleGroupItem", "Toggle"],
+      /(?:Item|Toggle)$/,
+    );
+    if (sym) {
+      return { componentName: sym, importSource: resolveImport("toggle-group") };
+    }
   }
   if (hint === "tab" && installed.has("tabs")) {
-    return resolveFor("tabs", "TabsTrigger");
+    const prim = primitiveByName.get("tabs");
+    const sym = pickMatchingExport(
+      prim?.exports ?? [],
+      ["TabsTrigger", "TabsTab"],
+      /(?:Trigger|Tab)$/,
+    );
+    if (sym) {
+      return { componentName: sym, importSource: resolveImport("tabs") };
+    }
   }
   if (hint === "radio" && installed.has("radio-group")) {
-    return resolveFor("radio-group", "RadioGroupItem");
+    const prim = primitiveByName.get("radio-group");
+    const sym = pickMatchingExport(
+      prim?.exports ?? [],
+      ["RadioGroupItem", "Radio"],
+      /(?:Item|Radio)$/,
+    );
+    if (sym) {
+      return { componentName: sym, importSource: resolveImport("radio-group") };
+    }
   }
-  return resolveFor("button", "Button");
+
+  const buttonPrim = primitiveByName.get("button");
+  return {
+    componentName: pickPrimaryComponentExport(buttonPrim?.exports ?? [], "Button"),
+    importSource: resolveImport("button"),
+  };
 }
 
 function dominantButtonHint(hints: ReadonlyArray<RawTagHint | undefined>): RawTagHint | undefined {
-  for (const preferred of ["toggle", "tab", "radio"] as const) {
-    if (hints.includes(preferred)) {
-      return preferred;
+  const counts: Record<"toggle" | "tab" | "radio" | "button", number> = {
+    toggle: 0,
+    tab: 0,
+    radio: 0,
+    button: 0,
+  };
+  for (const h of hints) {
+    if (h === "toggle" || h === "tab" || h === "radio") {
+      counts[h] += 1;
+    } else {
+      counts.button += 1;
     }
   }
-  return undefined;
+  let best: "toggle" | "tab" | "radio" | undefined;
+  let bestCount = 0;
+  for (const kind of ["toggle", "tab", "radio"] as const) {
+    if (counts[kind] > bestCount) {
+      best = kind;
+      bestCount = counts[kind];
+    }
+  }
+  // Only override <Button> when semantic triggers strictly outnumber plain <button> elements
+  return best && bestCount > counts.button ? best : undefined;
 }
 
 export interface BrokenAssetFinding {
@@ -265,6 +338,8 @@ export function evaluateRules(
   const projectTokenPool = new Set(inventory.cssTokens.map((t) => t.name));
   const candidatePool = projectTokenPool.size > 0 ? projectTokenPool : definedTokens;
   const themeCandidatePool = options?.themeTokens ?? candidatePool;
+  const tokenCandidateCache = new Map<string, string[]>();
+  const themeCandidateCache = new Map<string, string[]>();
 
   const cssEntryLabel = inventory.cssEntry ?? config.cssEntry;
   const primaryTokenFile = inventory.primaryTokenFile ?? cssEntryLabel;
@@ -421,7 +496,7 @@ export function evaluateRules(
           ? ref.locations
           : ref.lines.map((line) => ({ file: ref.file, line, column: 1 }));
       const first = locations[0];
-      const candidates = findNearestTokens(ref.token, candidatePool);
+      const candidates = findNearestTokensMulti([ref.token], candidatePool, tokenCandidateCache);
 
       diagnostics.push({
         ruleId: "kanon/undefined-token",
@@ -453,7 +528,15 @@ export function evaluateRules(
   if (config.rules.undefinedUtility !== "off" && inventory.undefinedUtilities) {
     for (const undef of inventory.undefinedUtilities) {
       const first = undef.locations[0];
-      const candidates = findNearestTokens(undef.expectedToken, themeCandidatePool);
+      const lookupNeedles =
+        undef.candidateTokens && undef.candidateTokens.length > 0
+          ? undef.candidateTokens
+          : [undef.expectedToken];
+      const candidates = findNearestTokensMulti(
+        lookupNeedles,
+        themeCandidatePool,
+        themeCandidateCache,
+      );
       diagnostics.push({
         ruleId: "kanon/undefined-utility",
         severity: config.rules.undefinedUtility,
@@ -490,6 +573,10 @@ export function evaluateRules(
           toPascalComponentName(prim.name),
         );
         const importers = prim.importers ?? [];
+        const reviewSummary =
+          importers.length > 0
+            ? `Only imported by unused primitive(s) (${importers.slice(0, 3).join(", ")}); reuse <${componentName}> from "${importSource}" or verify external/MDX references before removing.`
+            : `No importers found in scanned files; reuse <${componentName}> from "${importSource}" or verify external/MDX references before removing.`;
         diagnostics.push({
           ruleId: "kanon/unused-primitive",
           severity: config.rules.unusedPrimitives,
@@ -506,7 +593,7 @@ export function evaluateRules(
               source: importSource,
               named: [componentName],
             },
-            summary: `No importers found in scanned files; reuse <${componentName}> from "${importSource}" or verify external/MDX references before removing.`,
+            summary: reviewSummary,
           },
         });
       }
@@ -647,33 +734,66 @@ export function evaluateRules(
     }
   }
 
-  // 5b. [warn] Malformed inline kanon-ignore directives (missing `-- <reason>`)
+  // 5b. [warn] Malformed inline kanon-ignore directives (grouped per file+directive for line-shift stability)
   if (config.rules.invalidIgnore !== "off" && inventory.invalidIgnores) {
+    const groupedInvalid = new Map<
+      string,
+      {
+        file: string;
+        directive: string;
+        reason: "missing-reason" | "missing-rule";
+        locations: SourceLocation[];
+      }
+    >();
+
     for (const inv of inventory.invalidIgnores) {
-      diagnostics.push({
-        ruleId: "kanon/invalid-ignore",
-        severity: config.rules.invalidIgnore,
+      const key = `${inv.file}::${inv.directive}`;
+      const loc: SourceLocation = {
         file: inv.file,
         line: inv.line,
         column: inv.column ?? 1,
         ...(inv.endLine !== undefined ? { endLine: inv.endLine } : {}),
         ...(inv.endColumn !== undefined ? { endColumn: inv.endColumn } : {}),
-        fingerprint: `kanon/invalid-ignore::${inv.file}::${inv.line}`,
-        message: `Inline ignore directive "${inv.directive}" is missing a mandatory "-- <reason>" and was not applied.`,
-        locations: [
-          {
-            file: inv.file,
-            line: inv.line,
-            column: inv.column ?? 1,
-            ...(inv.endLine !== undefined ? { endLine: inv.endLine } : {}),
-            ...(inv.endColumn !== undefined ? { endColumn: inv.endColumn } : {}),
-          },
-        ],
+      };
+      const existing = groupedInvalid.get(key);
+      if (existing) {
+        existing.locations.push(loc);
+      } else {
+        groupedInvalid.set(key, {
+          file: inv.file,
+          directive: inv.directive,
+          reason: inv.reason,
+          locations: [loc],
+        });
+      }
+    }
+
+    for (const group of groupedInvalid.values()) {
+      const first = group.locations[0];
+      const isMissingRule = group.reason === "missing-rule";
+      const message = isMissingRule
+        ? `Inline ignore directive "${group.directive}" has no valid "kanon/<rule-id>" rule name and was not applied.`
+        : `Inline ignore directive "${group.directive}" is missing a mandatory "-- <reason>" and was not applied.`;
+      const summary = isMissingRule
+        ? `Specify a valid "kanon/<rule-id>" name before "--" (e.g. "kanon-ignore-next-line kanon/shadow-ui -- explain why").`
+        : `Append " -- <reason>" to the kanon-ignore directive (e.g. "${group.directive} -- explain why").`;
+
+      diagnostics.push({
+        ruleId: "kanon/invalid-ignore",
+        severity: config.rules.invalidIgnore,
+        file: group.file,
+        line: first?.line ?? 1,
+        column: first?.column ?? 1,
+        ...(first?.endLine !== undefined ? { endLine: first.endLine } : {}),
+        ...(first?.endColumn !== undefined ? { endColumn: first.endColumn } : {}),
+        fingerprint: `kanon/invalid-ignore::${group.file}::${group.directive}`,
+        message,
+        locations: group.locations,
         fix: {
           kind: "refactor",
-          target: inv.directive,
-          file: inv.file,
-          summary: `Append " -- <reason>" to the kanon-ignore directive on line ${inv.line} (e.g. "${inv.directive} -- explain why").`,
+          target: group.directive,
+          file: group.file,
+          summary,
         },
       });
     }

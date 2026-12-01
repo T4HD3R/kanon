@@ -109,16 +109,23 @@ export function assertWithinBoundary(
   const rel = path.relative(realRoot, realTarget);
   if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new Error(
-      `Refusing to write ${label} outside repository boundary: "${targetAbsPath}" is outside "${realRoot}".`,
+      `Refusing to access ${label} outside repository boundary: "${targetAbsPath}" is outside "${realRoot}".`,
     );
   }
 }
 
-function isWithinDirectory(rootDir: string, candidateAbs: string): boolean {
+export function isWithinDirectory(rootDir: string, candidateAbs: string): boolean {
   const realRoot = resolveRealPath(rootDir);
   const realCand = resolveRealPath(candidateAbs);
   const rel = path.relative(realRoot, realCand);
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+}
+
+export function isWithinOrEqualDirectory(rootDir: string, candidateAbs: string): boolean {
+  const realRoot = resolveRealPath(rootDir);
+  const realCand = resolveRealPath(candidateAbs);
+  const rel = path.relative(realRoot, realCand);
+  return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 function packageJsonHasWorkspaces(pkgPath: string): boolean {
@@ -158,9 +165,22 @@ export function findWorkspaceRoot(startDir: string): string {
     if (
       !workspaceMarker &&
       (isExistingFile(path.join(cursor, "pnpm-workspace.yaml")) ||
+        isExistingFile(path.join(cursor, "turbo.json")) ||
+        isExistingFile(path.join(cursor, "nx.json")) ||
         packageJsonHasWorkspaces(path.join(cursor, "package.json")))
     ) {
       workspaceMarker = cursor;
+    }
+
+    if (
+      !workspaceMarker &&
+      isExistingDir(path.join(cursor, "apps")) &&
+      isExistingDir(path.join(cursor, "packages"))
+    ) {
+      const relFromCursor = toPosix(path.relative(cursor, absStart));
+      if (relFromCursor.startsWith("apps/") || relFromCursor.startsWith("packages/")) {
+        workspaceMarker = cursor;
+      }
     }
 
     if (existsSync(path.join(cursor, ".git"))) {
@@ -566,19 +586,23 @@ function resolveSubpathFromPackageExports(
   return undefined;
 }
 
-/**
- * Resolves a bare workspace package CSS `@import` (e.g. `@coss/ui/globals.css`) directly
- * from `workspaceRoot/packages/*` (or `apps/*`) without requiring `node_modules` to be installed.
- */
-export function resolveWorkspacePackageCss(
-  specifier: string,
+export interface WorkspacePackageManifestEntry {
+  name: string;
+  dir: string;
+  exportsField: unknown;
+}
+
+function listWorkspacePackageEntries(
   workspaceRoot: string,
-): string | undefined {
-  const parsed = parseBarePackageSpecifier(specifier);
-  if (!parsed) {
-    return undefined;
+  cache?: Map<string, WorkspacePackageManifestEntry[]>,
+): WorkspacePackageManifestEntry[] {
+  const cacheKey = resolveRealPath(workspaceRoot);
+  const cached = cache?.get(cacheKey);
+  if (cached) {
+    return cached;
   }
 
+  const collected: WorkspacePackageManifestEntry[] = [];
   const searchRoots = ["packages", "apps"]
     .map((dir) => path.join(workspaceRoot, dir))
     .filter(isExistingDir);
@@ -597,40 +621,71 @@ export function resolveWorkspacePackageCss(
         continue;
       }
       const pkgJson = readJsonSafe(path.join(pkgDir, "package.json"));
-      if (pkgJson?.["name"] !== parsed.pkgName) {
+      const pkgName = typeof pkgJson?.["name"] === "string" ? pkgJson["name"] : undefined;
+      if (!pkgName) {
         continue;
       }
+      collected.push({
+        name: pkgName,
+        dir: pkgDir,
+        exportsField: pkgJson?.["exports"],
+      });
+    }
+  }
 
-      const fromExports = resolveSubpathFromPackageExports(
-        pkgDir,
-        pkgJson["exports"],
-        parsed.subpath,
-      );
-      if (fromExports && isWithinDirectory(workspaceRoot, fromExports)) {
-        return fromExports;
-      }
+  cache?.set(cacheKey, collected);
+  return collected;
+}
 
-      const relSubpath = parsed.subpath === "." ? "" : parsed.subpath.replace(/^\.\//, "");
-      const probePaths =
-        relSubpath.length > 0
-          ? [
-              relSubpath,
-              relSubpath.endsWith(".css") ? relSubpath : `${relSubpath}.css`,
-              `src/${relSubpath}`,
-              `src/styles/${relSubpath}`,
-              `styles/${relSubpath}`,
-            ]
-          : CSS_CANDIDATES;
+/**
+ * Resolves a bare workspace package CSS `@import` (e.g. `@coss/ui/globals.css`) directly
+ * from `workspaceRoot/packages/*` (or `apps/*`) without requiring `node_modules` to be installed.
+ */
+export function resolveWorkspacePackageCss(
+  specifier: string,
+  workspaceRoot: string,
+  cache?: Map<string, WorkspacePackageManifestEntry[]>,
+): string | undefined {
+  const parsed = parseBarePackageSpecifier(specifier);
+  if (!parsed) {
+    return undefined;
+  }
 
-      for (const rel of probePaths) {
-        const cand = path.resolve(pkgDir, rel);
-        if (
-          cand.toLowerCase().endsWith(".css") &&
-          isWithinDirectory(workspaceRoot, cand) &&
-          isExistingFile(cand)
-        ) {
-          return cand;
-        }
+  const packages = listWorkspacePackageEntries(workspaceRoot, cache);
+  for (const pkg of packages) {
+    if (pkg.name !== parsed.pkgName) {
+      continue;
+    }
+
+    const fromExports = resolveSubpathFromPackageExports(pkg.dir, pkg.exportsField, parsed.subpath);
+    if (
+      fromExports &&
+      isWithinDirectory(workspaceRoot, fromExports) &&
+      resolveRealPath(fromExports).toLowerCase().endsWith(".css")
+    ) {
+      return fromExports;
+    }
+
+    const relSubpath = parsed.subpath === "." ? "" : parsed.subpath.replace(/^\.\//, "");
+    const probePaths =
+      relSubpath.length > 0
+        ? [
+            relSubpath,
+            relSubpath.endsWith(".css") ? relSubpath : `${relSubpath}.css`,
+            `src/${relSubpath}`,
+            `src/styles/${relSubpath}`,
+            `styles/${relSubpath}`,
+          ]
+        : CSS_CANDIDATES;
+
+    for (const rel of probePaths) {
+      const cand = path.resolve(pkg.dir, rel);
+      if (
+        isWithinDirectory(workspaceRoot, cand) &&
+        resolveRealPath(cand).toLowerCase().endsWith(".css") &&
+        isExistingFile(cand)
+      ) {
+        return cand;
       }
     }
   }

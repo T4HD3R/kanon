@@ -10,15 +10,27 @@ import type {
   TokenReferenceRecord,
 } from "@kanon-ui/core";
 import { type SelectorList, transform } from "lightningcss";
-import { findWorkspaceRoot, resolveWorkspacePackageCss } from "./config-discovery.js";
-import { type InlineIgnoreMap, isRuleIgnoredAtLine, parseInlineIgnoresDetailed } from "./ignore.js";
+import {
+  findWorkspaceRoot,
+  isWithinDirectory,
+  resolveRealPath,
+  resolveWorkspacePackageCss,
+  type WorkspacePackageManifestEntry,
+} from "./config-discovery.js";
+import { type InlineIgnoreMap, isRuleIgnoredAtLine, parseCssInlineIgnores } from "./ignore.js";
 import {
   buildLineIndex,
   offsetToLine,
   spanToLocation,
   stripCommentsPreservingLines,
 } from "./line-index.js";
-import { filterThemeTokensWithResets, TAILWIND_V4_DEFAULT_THEME_TOKENS } from "./tailwind-theme.js";
+import {
+  filterThemeTokensWithResets,
+  isTokenResetByNamespaces,
+  TAILWIND_V4_DEFAULT_THEME_TOKENS,
+} from "./tailwind-theme.js";
+
+const MAX_CSS_FILES = 500;
 
 interface CustomClassDeclaration {
   file: string;
@@ -43,8 +55,10 @@ export interface CssScanResult {
   themeTokens: Set<string>;
   /** Map from `@theme` token name (e.g. `--color-primary`) to underlying var() targets (e.g. `--primary`). */
   themeAliases: Map<string, Set<string>>;
-  /** All CSS class names and `@utility` names defined in local or imported package stylesheets. */
+  /** All CSS class names and static `@utility` names defined in local or imported package stylesheets. */
   knownCssClasses: Set<string>;
+  /** Functional Tailwind v4 `@utility name-*` prefixes (e.g. `text-gradient-`). */
+  knownUtilityPrefixes: Set<string>;
   /** Custom properties referenced via var(--x) without a fallback inside CSS. */
   tokenReferences: TokenReferenceRecord[];
   /** Custom class names mapped to their first 1-based declaration site in CSS. */
@@ -70,8 +84,17 @@ function isExistingFile(absPath: string): boolean {
 }
 
 function normalizeVisitKey(absPath: string): string {
-  const canonical = path.resolve(absPath);
+  // Canonicalize through symlinks so symlink loops cannot explode visit keys.
+  const canonical = resolveRealPath(absPath);
   return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
+function isValidCssWithinBoundary(workspaceRoot: string, candidateAbs: string): boolean {
+  if (!isWithinDirectory(workspaceRoot, candidateAbs)) {
+    return false;
+  }
+  const realPath = resolveRealPath(candidateAbs);
+  return realPath.toLowerCase().endsWith(".css") && isExistingFile(realPath);
 }
 
 function collectClassNamesFromSelectors(
@@ -103,8 +126,9 @@ function collectClassNamesFromSelectors(
 }
 
 /**
- * Extracts `--custom-prop: value` declarations from a flat declaration list
- * (supporting both semicolon-terminated and final declarations before `}`).
+ * Extracts `--custom-prop: value` declarations from a flat declaration list in a quote- and
+ * parenthesis-aware pass so `;` inside quoted URLs (e.g. `url("data:image/svg+xml;utf8,...")`)
+ * never truncates property values.
  */
 function extractCustomPropsWithLines(
   block: string,
@@ -112,14 +136,66 @@ function extractCustomPropsWithLines(
   lineStarts: readonly number[],
 ): Array<{ name: string; value: string; line: number }> {
   const props: Array<{ name: string; value: string; line: number }> = [];
-  const propRegex = /(--[a-zA-Z0-9_-]+)\s*:\s*([^;{}]+?)(?:;|$)/g;
-  for (const match of block.matchAll(propRegex)) {
-    const name = match[1];
-    const value = match[2];
-    if (name && value && value.trim().length > 0) {
-      const line = offsetToLine(lineStarts, baseOffset + (match.index ?? 0));
-      props.push({ name, value: normalizeCssValue(value), line });
+  let segStart = 0;
+  let quote: '"' | "'" | undefined;
+  let parenDepth = 0;
+  let braceDepth = 0;
+
+  const flushSegment = (endIdx: number) => {
+    const raw = block.slice(segStart, endIdx);
+    const leadingWs = raw.length - raw.trimStart().length;
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("--")) {
+      return;
     }
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx <= 2) {
+      return;
+    }
+    const name = trimmed.slice(0, colonIdx).trim();
+    if (!/^--[a-zA-Z0-9_-]+$/.test(name)) {
+      return;
+    }
+    const value = normalizeCssValue(trimmed.slice(colonIdx + 1));
+    if (value.length === 0) {
+      return;
+    }
+    const line = offsetToLine(lineStarts, baseOffset + segStart + leadingWs);
+    props.push({ name, value, line });
+  };
+
+  for (let i = 0; i < block.length; i += 1) {
+    const ch = block[i] ?? "";
+    if (quote !== undefined) {
+      if (ch === "\\" && i + 1 < block.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = undefined;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      parenDepth += 1;
+    } else if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+    } else if (ch === "{") {
+      braceDepth += 1;
+    } else if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      if (braceDepth === 0) {
+        segStart = i + 1;
+      }
+    } else if (ch === ";" && parenDepth === 0 && braceDepth === 0) {
+      flushSegment(i);
+      segStart = i + 1;
+    }
+  }
+  if (segStart < block.length && braceDepth === 0) {
+    flushSegment(block.length);
   }
   return props;
 }
@@ -174,6 +250,8 @@ interface AtThemeInfo {
   aliases: Map<string, Set<string>>;
   /** Reset namespace prefixes from `--<ns>-*: initial` or `--*: initial`. */
   resetNamespaces: Set<string>;
+  /** Single-token resets from `--color-blue-500: initial`. */
+  resetTokens: Set<string>;
   inlineBlockCount: number;
   plainBlockCount: number;
 }
@@ -183,6 +261,7 @@ function extractAtThemeProps(cleanedCss: string, lineStarts: readonly number[]):
   const referenced = new Set<string>();
   const aliases = new Map<string, Set<string>>();
   const resetNamespaces = new Set<string>();
+  const resetTokens = new Set<string>();
   let inlineBlockCount = 0;
   let plainBlockCount = 0;
 
@@ -196,9 +275,23 @@ function extractAtThemeProps(cleanedCss: string, lineStarts: readonly number[]):
     const startIdx = (match.index ?? 0) + match[0].length;
     let depth = 1;
     let cursor = startIdx;
+    let quote: '"' | "'" | undefined;
     while (cursor < cleanedCss.length && depth > 0) {
       const ch = cleanedCss[cursor];
-      if (ch === "{") {
+      if (quote !== undefined) {
+        if (ch === "\\" && cursor + 1 < cleanedCss.length) {
+          cursor += 2;
+          continue;
+        }
+        if (ch === quote) {
+          quote = undefined;
+        }
+        cursor += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === "{") {
         depth += 1;
       } else if (ch === "}") {
         depth -= 1;
@@ -207,8 +300,10 @@ function extractAtThemeProps(cleanedCss: string, lineStarts: readonly number[]):
     }
     const body = cleanedCss.slice(startIdx, Math.max(startIdx, cursor - 1));
 
-    // Honor Tailwind v4 namespace resets (`--color-*: initial;`, `--*: initial;`)
-    for (const resetMatch of body.matchAll(/(--(?:[a-zA-Z0-9_-]+-)?)?\*\s*:\s*initial\b/g)) {
+    // Honor Tailwind v4 namespace resets (`--color-*: initial;`, `--*: initial;`) without backtracking
+    for (const resetMatch of body.matchAll(
+      /(?<![a-zA-Z0-9_-])(--(?:[a-zA-Z0-9_-]+-)?)\*\s*:\s*initial\b/g,
+    )) {
       const prefix = resetMatch[1];
       if (prefix && prefix.startsWith("--")) {
         resetNamespaces.add(prefix);
@@ -217,8 +312,11 @@ function extractAtThemeProps(cleanedCss: string, lineStarts: readonly number[]):
 
     for (const prop of extractCustomPropsWithLines(body, startIdx, lineStarts)) {
       if (prop.value === "initial") {
+        resetTokens.add(prop.name);
+        declared.delete(prop.name);
         continue;
       }
+      resetTokens.delete(prop.name);
       declared.set(prop.name, { line: prop.line, value: prop.value });
       for (const varRef of prop.value.matchAll(/var\(\s*(--[a-zA-Z0-9_-]+)/g)) {
         const refName = varRef[1];
@@ -231,17 +329,32 @@ function extractAtThemeProps(cleanedCss: string, lineStarts: readonly number[]):
       }
     }
   }
-  return { declared, referenced, aliases, resetNamespaces, inlineBlockCount, plainBlockCount };
+  return {
+    declared,
+    referenced,
+    aliases,
+    resetNamespaces,
+    resetTokens,
+    inlineBlockCount,
+    plainBlockCount,
+  };
 }
 
-function extractAtUtilityNames(cleanedCss: string): string[] {
-  const names: string[] = [];
-  for (const match of cleanedCss.matchAll(/@utility\s+([a-zA-Z0-9_-]+)\s*\{/g)) {
-    if (match[1]) {
-      names.push(match[1]);
+function extractAtUtilityNames(cleanedCss: string): { exact: string[]; prefixes: string[] } {
+  const exact: string[] = [];
+  const prefixes: string[] = [];
+  for (const match of cleanedCss.matchAll(/@utility\s+([a-zA-Z0-9_-]+)(-\*)?\s*\{/g)) {
+    const base = match[1];
+    if (!base) {
+      continue;
+    }
+    if (match[2] === "-*") {
+      prefixes.push(`${base}-`);
+    } else {
+      exact.push(base);
     }
   }
-  return names;
+  return { exact, prefixes };
 }
 
 function getFinalCompoundSelector(selectorPart: string): string {
@@ -321,6 +434,10 @@ function ancestorIsDarkMedia(header: string): boolean {
 
 function isDarkRootBlock(selector: string, ancestors: readonly string[]): boolean {
   if (selectorTextMatchesDark(selector)) {
+    return true;
+  }
+  // CSS Nesting: `:root { @media (prefers-color-scheme: dark) { --bg: #000; } }`
+  if (ancestorIsDarkMedia(selector) && ancestors.some((a) => selectorTextMatchesRoot(a))) {
     return true;
   }
   const hasDarkAncestor = ancestors.some(
@@ -436,6 +553,7 @@ function parseScopedCssBlocks(cleanedCss: string): ScopedCssBlock[] {
 interface ExtractedCssImports {
   localAndWorkspacePaths: string[];
   importsTailwind: boolean;
+  skipDefaultTheme: boolean;
   tailwindThemePath?: string;
 }
 
@@ -447,9 +565,11 @@ function extractLocalCssImports(
   cleanedCss: string,
   currentAbsPath: string,
   workspaceRoot: string,
+  workspacePkgCache: Map<string, WorkspacePackageManifestEntry[]>,
 ): ExtractedCssImports {
   const localAndWorkspacePaths: string[] = [];
   let importsTailwind = false;
+  let skipDefaultTheme = false;
   let tailwindThemePath: string | undefined;
   const dir = path.dirname(currentAbsPath);
   const req = createRequire(currentAbsPath);
@@ -470,10 +590,14 @@ function extractLocalCssImports(
 
     if (isTailwindThemeImport(specifier)) {
       importsTailwind = true;
+      if (/\btheme\(\s*none\s*\)/i.test(match[0])) {
+        skipDefaultTheme = true;
+        continue;
+      }
       if (!tailwindThemePath) {
         try {
           const resolvedTw = req.resolve("tailwindcss/theme.css");
-          if (resolvedTw.toLowerCase().endsWith(".css") && isExistingFile(resolvedTw)) {
+          if (isValidCssWithinBoundary(workspaceRoot, resolvedTw)) {
             tailwindThemePath = resolvedTw;
           }
         } catch {
@@ -491,8 +615,8 @@ function extractLocalCssImports(
       ? [path.resolve(dir, specifier)]
       : [path.resolve(dir, `${specifier}.css`)];
 
-    const resolvedLocal = localCandidates.find(
-      (cand) => cand.toLowerCase().endsWith(".css") && isExistingFile(cand),
+    const resolvedLocal = localCandidates.find((cand) =>
+      isValidCssWithinBoundary(workspaceRoot, cand),
     );
     if (resolvedLocal) {
       localAndWorkspacePaths.push(resolvedLocal);
@@ -508,7 +632,7 @@ function extractLocalCssImports(
       for (const spec of pkgCandidates) {
         try {
           const candidate = req.resolve(spec);
-          if (candidate.toLowerCase().endsWith(".css") && isExistingFile(candidate)) {
+          if (isValidCssWithinBoundary(workspaceRoot, candidate)) {
             resolvedPkg = candidate;
             break;
           }
@@ -517,9 +641,9 @@ function extractLocalCssImports(
         }
       }
       if (!resolvedPkg) {
-        resolvedPkg = resolveWorkspacePackageCss(specifier, workspaceRoot);
+        resolvedPkg = resolveWorkspacePackageCss(specifier, workspaceRoot, workspacePkgCache);
       }
-      if (resolvedPkg) {
+      if (resolvedPkg && isValidCssWithinBoundary(workspaceRoot, resolvedPkg)) {
         localAndWorkspacePaths.push(resolvedPkg);
       }
     }
@@ -528,6 +652,7 @@ function extractLocalCssImports(
   return {
     localAndWorkspacePaths,
     importsTailwind,
+    skipDefaultTheme,
     ...(tailwindThemePath ? { tailwindThemePath } : {}),
   };
 }
@@ -541,7 +666,9 @@ interface SingleCssContribution {
   themeReferenced: Set<string>;
   themeAliases: Map<string, Set<string>>;
   resetNamespaces: Set<string>;
+  resetTokens: Set<string>;
   utilityNames: string[];
+  utilityPrefixes: string[];
   rootDeclCount: number;
   themeDeclCount: number;
   preferInlineTheme: boolean;
@@ -550,14 +677,40 @@ interface SingleCssContribution {
   invalidIgnores: InvalidIgnoreRecord[];
 }
 
-function scanSingleCssFile(absPath: string, relPath: string): SingleCssContribution {
+function isInitialLightningCustomDecl(rawValue: unknown): boolean {
+  if (!Array.isArray(rawValue)) {
+    return false;
+  }
+  const significant = rawValue.filter((entry) => {
+    const item = entry as { type?: string; value?: { type?: string } } | undefined;
+    return !(item?.type === "token" && item.value?.type === "white-space");
+  });
+  if (significant.length !== 1) {
+    return false;
+  }
+  const only = significant[0] as
+    | { type?: string; value?: { type?: string; value?: unknown } }
+    | undefined;
+  return (
+    only?.type === "token" &&
+    only.value?.type === "ident" &&
+    typeof only.value.value === "string" &&
+    only.value.value.toLowerCase() === "initial"
+  );
+}
+
+function scanSingleCssFile(
+  absPath: string,
+  relPath: string,
+  preloaded?: { raw: string; cleaned: string },
+): SingleCssContribution {
   const isNodeModules = absPath.split(path.sep).includes("node_modules");
-  const cssText = readFileSync(absPath, "utf8");
-  const { ignores, invalid } = parseInlineIgnoresDetailed(cssText);
-  const cleanedCss = stripCommentsPreservingLines(cssText, false);
+  const cssText = preloaded?.raw ?? readFileSync(absPath, "utf8");
+  const cleanedCss = preloaded?.cleaned ?? stripCommentsPreservingLines(cssText, false);
   const lineStarts = buildLineIndex(cleanedCss);
+  const { ignores, invalid } = parseCssInlineIgnores(cssText, lineStarts);
   const themeInfo = extractAtThemeProps(cleanedCss, lineStarts);
-  const utilityNames = extractAtUtilityNames(cleanedCss);
+  const utilityInfo = extractAtUtilityNames(cleanedCss);
 
   const tokenMap = new Map<string, CssTokenRecord>();
   const definedTokens = new Set<string>();
@@ -591,9 +744,9 @@ function scanSingleCssFile(absPath: string, relPath: string): SingleCssContribut
       Rule: {
         style(rule) {
           const selectors = rule.value.selectors;
-          // LightningCSS rule.value.loc.line/column are 0-based; normalize to 1-based
+          // LightningCSS rule.value.loc.line is 0-based while loc.column is already 1-based
           const ruleLine = rule.value.loc.line + 1;
-          const ruleColumn = rule.value.loc.column + 1;
+          const ruleColumn = Math.max(1, rule.value.loc.column);
           collectClassNamesFromSelectors(
             selectors,
             relPath,
@@ -605,7 +758,11 @@ function scanSingleCssFile(absPath: string, relPath: string): SingleCssContribut
 
           const decls = rule.value.declarations?.declarations ?? [];
           for (const decl of decls) {
-            if (decl.property === "custom" && decl.value.name.startsWith("--")) {
+            if (
+              decl.property === "custom" &&
+              decl.value.name.startsWith("--") &&
+              !isInitialLightningCustomDecl(decl.value.value)
+            ) {
               definedTokens.add(decl.value.name);
             }
           }
@@ -687,7 +844,9 @@ function scanSingleCssFile(absPath: string, relPath: string): SingleCssContribut
     themeReferenced: themeInfo.referenced,
     themeAliases: themeInfo.aliases,
     resetNamespaces: themeInfo.resetNamespaces,
-    utilityNames,
+    resetTokens: themeInfo.resetTokens,
+    utilityNames: utilityInfo.exact,
+    utilityPrefixes: utilityInfo.prefixes,
     rootDeclCount,
     themeDeclCount: themeInfo.declared.size,
     preferInlineTheme: themeInfo.inlineBlockCount >= themeInfo.plainBlockCount,
@@ -701,28 +860,52 @@ function scanSingleCssFile(absPath: string, relPath: string): SingleCssContribut
 
 /**
  * Recursively scans one or more CSS entry files and all locally/package `@import`ed stylesheets
- * using LightningCSS (Rust NAPI), preserving CSS cascade order and exact `file:line:column` sites.
+ * using LightningCSS (Rust NAPI), preserving CSS cascade order, workspace boundary containment,
+ * and exact `file:line:column` sites.
  */
-export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]): CssScanResult {
-  const workspaceRoot = findWorkspaceRoot(rootDir);
+export function scanCssGraph(
+  rootDir: string,
+  entryRelPaths: readonly string[],
+  workspaceRootOverride?: string,
+): CssScanResult {
+  const realRootDir = resolveRealPath(rootDir);
+  const workspaceRoot = workspaceRootOverride ?? findWorkspaceRoot(rootDir);
+  const workspacePkgCache = new Map<string, WorkspacePackageManifestEntry[]>();
   const visited = new Set<string>();
   const orderedFiles: string[] = [];
+  const fileTextCache = new Map<string, { raw: string; cleaned: string }>();
   let importsTailwind = false;
+  let skipDefaultTheme = false;
   let tailwindThemePath: string | undefined;
 
   const visit = (absPath: string) => {
-    const canonical = path.resolve(absPath);
+    if (orderedFiles.length >= MAX_CSS_FILES) {
+      return;
+    }
+    if (!isValidCssWithinBoundary(workspaceRoot, absPath)) {
+      return;
+    }
+    const canonical = resolveRealPath(absPath);
     const visitKey = normalizeVisitKey(canonical);
-    if (visited.has(visitKey) || !isExistingFile(canonical)) {
+    if (visited.has(visitKey)) {
       return;
     }
     visited.add(visitKey);
 
     const raw = readFileSync(canonical, "utf8");
     const cleaned = stripCommentsPreservingLines(raw, false);
-    const parsedImports = extractLocalCssImports(cleaned, canonical, workspaceRoot);
+    fileTextCache.set(visitKey, { raw, cleaned });
+    const parsedImports = extractLocalCssImports(
+      cleaned,
+      canonical,
+      workspaceRoot,
+      workspacePkgCache,
+    );
     if (parsedImports.importsTailwind) {
       importsTailwind = true;
+    }
+    if (parsedImports.skipDefaultTheme) {
+      skipDefaultTheme = true;
     }
     if (parsedImports.tailwindThemePath && !tailwindThemePath) {
       tailwindThemePath = parsedImports.tailwindThemePath;
@@ -731,7 +914,9 @@ export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]):
     for (const importedAbs of parsedImports.localAndWorkspacePaths) {
       visit(importedAbs);
     }
-    orderedFiles.push(canonical);
+    if (orderedFiles.length < MAX_CSS_FILES) {
+      orderedFiles.push(canonical);
+    }
   };
 
   for (const rel of entryRelPaths) {
@@ -749,7 +934,9 @@ export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]):
   const allThemeReferenced = new Set<string>();
   const themeAliases = new Map<string, Set<string>>();
   const resetNamespaces = new Set<string>();
+  const resetTokens = new Set<string>();
   const knownCssClasses = new Set<string>();
+  const knownUtilityPrefixes = new Set<string>();
   const tokenReferences: TokenReferenceRecord[] = [];
   const customClasses = new Map<string, CustomClassDeclaration>();
   const invalidIgnores: InvalidIgnoreRecord[] = [];
@@ -759,9 +946,10 @@ export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]):
   let bestTokenScore = -1;
 
   for (const absPath of orderedFiles) {
-    const relPath = normalizeRelPath(rootDir, absPath);
+    const relPath = normalizeRelPath(realRootDir, absPath);
     cssFiles.push(relPath);
-    const contrib = scanSingleCssFile(absPath, relPath);
+    const preloaded = fileTextCache.get(normalizeVisitKey(absPath));
+    const contrib = scanSingleCssFile(absPath, relPath, preloaded);
 
     if (!contrib.isNodeModules) {
       const fileTokenScore = contrib.rootDeclCount + contrib.themeDeclCount;
@@ -772,6 +960,19 @@ export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]):
           primaryTokenBlock = ":root";
         } else {
           primaryTokenBlock = contrib.preferInlineTheme ? "@theme inline" : "@theme";
+        }
+      }
+    }
+
+    // Apply cascade resets from this stylesheet to previously imported local theme tokens
+    if (contrib.resetNamespaces.size > 0 || contrib.resetTokens.size > 0) {
+      for (const existingTok of localThemeTokens) {
+        if (
+          contrib.resetTokens.has(existingTok) ||
+          isTokenResetByNamespaces(existingTok, contrib.resetNamespaces)
+        ) {
+          localThemeTokens.delete(existingTok);
+          localDefinedTokens.delete(existingTok);
         }
       }
     }
@@ -788,6 +989,9 @@ export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]):
     for (const ns of contrib.resetNamespaces) {
       resetNamespaces.add(ns);
     }
+    for (const tok of contrib.resetTokens) {
+      resetTokens.add(tok);
+    }
     for (const [themeTok, targets] of contrib.themeAliases) {
       const existing = themeAliases.get(themeTok) ?? new Set<string>();
       for (const target of targets) {
@@ -797,6 +1001,9 @@ export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]):
     }
     for (const utilName of contrib.utilityNames) {
       knownCssClasses.add(utilName);
+    }
+    for (const prefix of contrib.utilityPrefixes) {
+      knownUtilityPrefixes.add(prefix);
     }
     tokenReferences.push(...contrib.tokenReferences);
     invalidIgnores.push(...contrib.invalidIgnores);
@@ -841,22 +1048,22 @@ export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]):
     }
   }
 
-  // Merge Tailwind v4 default theme (from installed `tailwindcss/theme.css` or built-in snapshot),
-  // honoring any `@theme { --<ns>-*: initial; }` resets before re-applying project-local tokens.
+  // Merge Tailwind v4 default theme (unless `@import "tailwindcss" theme(none);`),
+  // honoring both wildcard namespace resets and single-token resets before re-applying project tokens.
   const definedTokens = new Set<string>();
   const themeTokens = new Set<string>();
-  if (importsTailwind) {
+  if (importsTailwind && !skipDefaultTheme) {
     let baseTwTokens: ReadonlySet<string> = TAILWIND_V4_DEFAULT_THEME_TOKENS;
     if (tailwindThemePath) {
       const twContrib = scanSingleCssFile(
         tailwindThemePath,
-        normalizeRelPath(rootDir, tailwindThemePath),
+        normalizeRelPath(realRootDir, resolveRealPath(tailwindThemePath)),
       );
       if (twContrib.themeDeclaredTokens.size > 0) {
         baseTwTokens = twContrib.themeDeclaredTokens;
       }
     }
-    const filteredTw = filterThemeTokensWithResets(baseTwTokens, resetNamespaces);
+    const filteredTw = filterThemeTokensWithResets(baseTwTokens, resetNamespaces, resetTokens);
     for (const tok of filteredTw) {
       definedTokens.add(tok);
       themeTokens.add(tok);
@@ -880,6 +1087,7 @@ export function scanCssGraph(rootDir: string, entryRelPaths: readonly string[]):
     themeTokens,
     themeAliases,
     knownCssClasses,
+    knownUtilityPrefixes,
     tokenReferences,
     customClasses,
     invalidIgnores,

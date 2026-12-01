@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import {
   CHECK_REPORT_SCHEMA_VERSION,
   CheckReportSchema,
@@ -1552,5 +1553,364 @@ describe("@kanon-ui/scanner", () => {
 
     // state-soup uses strict `>` (5 useState hooks does not trigger threshold 5)
     expect(diagnostics.filter((d) => d.ruleId === "kanon/state-soup")).toEqual([]);
+  });
+
+  it("keeps SARIF regions valid and pinpoints exact newLocations across baseline regressions and invalid-ignore line shifts", async () => {
+    const repo = createFixtureRepo({
+      "src/styles/global.css": '@import "tailwindcss";\n:root { --primary: #111; }\n',
+      "src/views/List.tsx": [
+        "export function List() {",
+        "  // kanon-ignore-next-line kanon/shadow-ui",
+        "  // kanon-ignore-next-line shadow-ui -- forgot kanon prefix",
+        "  return (",
+        "    <div>",
+        '      <span className="text-[11px]">Old 1</span>',
+        '      <span className="text-[11px]">Old 2</span>',
+        '      <span className="text-[11px]">Old 3</span>',
+        '      <span className="text-[11px]">Old 4</span>',
+        '      <span className="text-[11px]">Old 5</span>',
+        "    </div>",
+        "  );",
+        "}",
+      ].join("\n"),
+    });
+
+    const config = KanonConfigSchema.parse({});
+    const before = await scanRepository(repo, config);
+    const invalidBefore = before.diagnostics.filter((d) => d.ruleId === "kanon/invalid-ignore");
+    expect(invalidBefore).toHaveLength(2);
+    expect(invalidBefore.some((d) => d.message.includes("kanon/<rule-id>"))).toBe(true);
+    expect(invalidBefore.some((d) => d.message.includes("-- <reason>"))).toBe(true);
+
+    const baseline = createBaseline(before.diagnostics, { rootDir: repo });
+
+    // Prepend 2 lines AND insert a brand-new arbitrary utility ABOVE the 5 frozen lines
+    writeFileSync(
+      path.join(repo, "src/views/List.tsx"),
+      [
+        "// line shift 1",
+        "// line shift 2",
+        "export function List() {",
+        "  // kanon-ignore-next-line kanon/shadow-ui",
+        "  // kanon-ignore-next-line shadow-ui -- forgot kanon prefix",
+        "  return (",
+        "    <div>",
+        '      <p className="text-[11px]">BRAND NEW TOP</p>',
+        '      <span className="text-[11px]">Old 1</span>',
+        '      <span className="text-[11px]">Old 2</span>',
+        '      <span className="text-[11px]">Old 3</span>',
+        '      <span className="text-[11px]">Old 4</span>',
+        '      <span className="text-[11px]">Old 5</span>',
+        "    </div>",
+        "  );",
+        "}",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const after = await scanRepository(repo, config);
+    const diff = applyBaseline(after.diagnostics, baseline, { rootDir: repo });
+
+    // Both malformed ignores stay frozen across the 2-line shift
+    expect(diff.active.filter((d) => d.ruleId === "kanon/invalid-ignore")).toEqual([]);
+    expect(diff.baselined.filter((d) => d.ruleId === "kanon/invalid-ignore")).toHaveLength(2);
+
+    // Regression pinpoints exact new line 8 (not legacy line 13) with valid non-inverted endLine/endColumn
+    const arbReg = diff.regressions.find((d) => d.ruleId === "kanon/repeated-arbitrary-value");
+    expect(arbReg?.line).toBe(8);
+    expect(arbReg?.endLine).toBe(8);
+    expect((arbReg?.endColumn ?? 0) > (arbReg?.column ?? 0)).toBe(true);
+    expect(arbReg?.newLocations?.map((l) => l.line)).toEqual([8]);
+
+    const sarif = renderSarifReport({
+      schemaVersion: CHECK_REPORT_SCHEMA_VERSION,
+      tool: { name: "kanon", version: "0.1.0" },
+      root: repo,
+      durationMs: 1,
+      summary: {
+        files: 1,
+        primitivesUsed: 0,
+        primitivesTotal: 0,
+        cssTokens: 1,
+        errors: 0,
+        warnings: diff.active.length,
+        advisories: 0,
+        regressions: diff.regressions.length,
+      },
+      diagnostics: diff.active,
+    });
+    const region = sarif.runs[0]?.results[0]?.locations[0]?.physicalLocation.region;
+    expect(region?.startLine).toBe(8);
+    expect(region?.endLine).toBe(8);
+    expect((region?.endColumn ?? 0) > (region?.startColumn ?? 0)).toBe(true);
+  });
+
+  it("preserves sibling @theme namespaces, eliminates cva/tv/template/bg-position FPs, tracks uiDir and directional utilities, and honors theme(none)", async () => {
+    const repo = createFixtureRepo({
+      "components.json": JSON.stringify({
+        tailwind: { css: "src/styles/globals.css" },
+        aliases: { ui: "@/components/ui" },
+      }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { paths: { "@/*": ["./src/*"] } },
+      }),
+      "src/styles/globals.css": [
+        '@import "tailwindcss";',
+        "@utility text-gradient-* { background-clip: text; }",
+        "@theme {",
+        "  --font-*: initial;",
+        '  --font-sans: "Inter", sans-serif;',
+        "  --color-blue-500: initial;",
+        "  --color-primary: var(--primary);",
+        "}",
+        ":root { --primary: #111111; }",
+      ].join("\n"),
+      "src/components/ui/button.tsx":
+        'export function Button() { return <button className="bg-primary text-white" />; }\n',
+      "src/views/Demo.tsx": [
+        'import { cva } from "class-variance-authority";',
+        'import { tv } from "tailwind-variants";',
+        'import { Button } from "@/components/ui/button";',
+        'const badge = cva("font-bold bg-top-left bg-bottom-right", {',
+        '  variants: { kind: { "text-only": "text-primary", "bg-subtle": "bg-primary" } },',
+        '  defaultVariants: { kind: "text-only" },',
+        '  compoundVariants: [{ kind: "bg-subtle", class: "font-medium" }],',
+        "});",
+        "const chip = tv({",
+        '  base: "border-t-primary ring-offset-primary bg-primary/[0.8]",',
+        '  variants: { shape: { "rounded-pill": "rounded-lg" } },',
+        '  defaultVariants: { shape: "rounded-pill" },',
+        "});",
+        "export function Demo({ idx }: { idx: number }) {",
+        "  return (",
+        "    <div className={`${badge()} ${chip()} bg-chart-${idx} text-gradient-hero text-primry bg-blue-500 bg-missing/[0.8]`}>",
+        "      <Button />",
+        "    </div>",
+        "  );",
+        "}",
+      ].join("\n"),
+    });
+
+    const discovered = discoverProjectConfig(repo);
+    const { inventory, diagnostics } = await scanRepository(repo, discovered.config);
+
+    // Only real undefined utilities are flagged (not font-bold, bg-top-left, text-only, bg-subtle, rounded-pill, bg-chart-, or text-gradient-hero)
+    const undefUtils = diagnostics
+      .filter((d) => d.ruleId === "kanon/undefined-utility")
+      .map((d) => d.fingerprint.split("::").at(-1))
+      .toSorted();
+    expect(undefUtils).toEqual(["bg-blue-500", "bg-missing", "text-primry"]);
+
+    // `text-primry` searches both `--text-*` and `--color-*` and suggests `--color-primary`
+    const typoDiag = diagnostics.find((d) => d.fingerprint.endsWith("::text-primry"));
+    expect(typoDiag?.fix?.kind).toBe("define-token");
+    if (typoDiag?.fix?.kind === "define-token") {
+      expect(typoDiag.fix.candidates).toContain("--color-primary");
+    }
+
+    // `inspect --primary` includes directional borders, ring-offset, arbitrary opacity, AND uiDir button.tsx
+    const primaryInfo = inspectTarget(inventory, diagnostics, "--primary", discovered.config);
+    expect(primaryInfo.kind).toBe("token");
+    if (primaryInfo.kind === "token") {
+      expect(primaryInfo.utilityUsages?.utilities).toEqual(
+        expect.arrayContaining([
+          "bg-primary",
+          "border-t-primary",
+          "ring-offset-primary",
+          "text-primary",
+        ]),
+      );
+      expect(primaryInfo.utilityUsages?.files.map((f) => f.file)).toContain(
+        "src/components/ui/button.tsx",
+      );
+    }
+
+    // `@import "tailwindcss" theme(none);` omits Tailwind default theme tokens (including `--spacing`)
+    const themeNoneRepo = createFixtureRepo({
+      "src/styles/global.css": [
+        '@import "tailwindcss" theme(none);',
+        ".box { padding: var(--spacing); color: var(--color-blue-500); }",
+      ].join("\n"),
+      "src/App.tsx": "export function App() { return <div />; }\n",
+    });
+    const themeNoneRes = await scanRepository(themeNoneRepo, KanonConfigSchema.parse({}));
+    const missingFromNone = themeNoneRes.diagnostics
+      .filter((d) => d.ruleId === "kanon/undefined-token")
+      .map((d) => d.fingerprint.split("::").at(-1))
+      .toSorted();
+    expect(missingFromNone).toEqual(["--color-blue-500", "--spacing"]);
+  });
+
+  it("handles emoji UTF-16 masking, exact template/CSS columns, CSS nesting dark media, quoted CSS URLs, comment-only ignores, Base UI button hints, and linear ReDoS", async () => {
+    const repo = createFixtureRepo({
+      "components.json": JSON.stringify({
+        tailwind: { css: "src/styles/global.css" },
+        aliases: { ui: "@/components/ui" },
+      }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { paths: { "@/*": ["./src/*"] } },
+      }),
+      "src/styles/global.css": [
+        ".cf-card { padding: 8px; }",
+        '@import "tailwindcss";',
+        ":root {",
+        "  --surface: #ffffff;",
+        '  --bg-pattern: url("data:image/svg+xml;utf8,<svg/>");',
+        "  @media (prefers-color-scheme: dark) {",
+        "    --surface: #09090b;",
+        "  }",
+        "}",
+      ].join("\n"),
+      "src/components/ui/button.tsx": "export function Button() { return <button />; }\n",
+      "src/components/ui/tabs.tsx":
+        "export function Tabs() { return <div />; }\nexport function TabsTab() { return <button />; }\n",
+      "src/components/ui/toggle-group.tsx":
+        "export function ToggleGroup() { return <div />; }\nexport function ToggleGroupItem() { return <button />; }\n",
+      "src/components/ui/skeleton.tsx": "export function Skeleton() { return <div />; }\n",
+      "src/components/ui/sidebar.tsx":
+        'import { Skeleton } from "@/components/ui/skeleton";\nexport function Sidebar() { return <Skeleton />; }\n',
+      "src/views/EdgeCases.tsx": [
+        `const icons = "${"🚀".repeat(25)}";`,
+        "// var(--commented-out)",
+        "// 🚀🎨✨🔥⚡",
+        'const realMissing = "var(--real-missing)";',
+        'const literalHelp = "// kanon-ignore-next-line kanon/shadow-ui";',
+        `// kanon-ignore ${" ".repeat(3000)} tail`,
+        "let idx = 2;",
+        "const mathNotToken = icons.length-(--idx);",
+        "export function EdgeCases() {",
+        "  return (",
+        "    <div className={`text-badutil cf-card`}>",
+        "      <button type='button'>A</button>",
+        "      <button type='button'>B</button>",
+        "      <button type='button'>C</button>",
+        "      <button data-state='open'>Menu</button>",
+        "      {realMissing}{literalHelp}{mathNotToken}",
+        "    </div>",
+        "  );",
+        "}",
+      ].join("\n"),
+      "src/views/TabsOnly.tsx": [
+        "export function TabsOnly() {",
+        '  return <button role="tab">Overview</button>;',
+        "}",
+      ].join("\n"),
+    });
+
+    const t0 = performance.now();
+    const discovered = discoverProjectConfig(repo);
+    const { inventory, diagnostics } = await scanRepository(repo, discovered.config);
+    const elapsedMs = performance.now() - t0;
+
+    // Linear-time ignore parser handles 3000-space comment effortlessly without ReDoS
+    expect(elapsedMs).toBeLessThan(2000);
+
+    // Emoji UTF-16 masking: commented var is masked, realMissing is caught, math `length-(--idx)` is ignored
+    const undefTokens = diagnostics
+      .filter((d) => d.ruleId === "kanon/undefined-token")
+      .map((d) => ({ tok: d.fingerprint.split("::").at(-1), line: d.line }));
+    expect(undefTokens).toEqual([{ tok: "--real-missing", line: 4 }]);
+
+    // TemplateLiteral exact 1-based column (points at `t` in `text-badutil`, col 22, not backtick col 21)
+    const badUtil = diagnostics.find((d) => d.fingerprint.endsWith("::text-badutil"));
+    expect(badUtil?.line).toBe(11);
+    expect(badUtil?.column).toBe(22);
+
+    // LightningCSS `.cf-card` at 1:1 reports column 1 (not off-by-one column 2)
+    const cfCard = inventory.customCssClasses.find((c) => c.className === "cf-card");
+    expect(cfCard?.line).toBe(1);
+    expect(cfCard?.column).toBe(1);
+
+    // CSS Nesting dark media + quoted semicolon data URL preserved intact
+    const surfaceTok = inventory.cssTokens.find((t) => t.name === "--surface");
+    expect(surfaceTok?.lightValue).toBe("#ffffff");
+    expect(surfaceTok?.darkValue).toBe("#09090b");
+    const bgPatternTok = inventory.cssTokens.find((t) => t.name === "--bg-pattern");
+    expect(bgPatternTok?.lightValue).toBe('url("data:image/svg+xml;utf8,<svg/>")');
+
+    // String literal `"// kanon-ignore-next-line ..."` does NOT produce kanon/invalid-ignore
+    const invalidIgnores = diagnostics.filter((d) => d.ruleId === "kanon/invalid-ignore");
+    expect(invalidIgnores).toHaveLength(1);
+    expect(invalidIgnores[0]?.line).toBe(6);
+
+    // Majority button hint: 3 plain <button> + 1 data-state -> suggests <Button>, not <ToggleGroupItem>
+    const edgeButtons = diagnostics.find(
+      (d) => d.fingerprint === "kanon/shadow-ui::src/views/EdgeCases.tsx::<button>",
+    );
+    expect(edgeButtons?.fix?.kind).toBe("add-import-and-replace");
+    if (edgeButtons?.fix?.kind === "add-import-and-replace") {
+      expect(edgeButtons.fix.replacement).toBe("<Button>");
+    }
+
+    // Base UI `TabsTab` export is respected when replacing `<button role="tab">`
+    const tabButton = diagnostics.find(
+      (d) => d.fingerprint === "kanon/shadow-ui::src/views/TabsOnly.tsx::<button>",
+    );
+    expect(tabButton?.fix?.kind).toBe("add-import-and-replace");
+    if (tabButton?.fix?.kind === "add-import-and-replace") {
+      expect(tabButton.fix.replacement).toBe("<TabsTab>");
+      expect(tabButton.fix.import.named).toEqual(["TabsTab"]);
+    }
+
+    // Unused primitive imported only by another unused primitive does not say "No importers found"
+    const unusedSkeleton = diagnostics.find((d) => d.fingerprint.endsWith("::skeleton"));
+    expect(unusedSkeleton?.fix?.summary).toContain("Only imported by unused primitive(s)");
+  });
+
+  it("enforces workspace containment against CSS traversal, symlink loops, and out-of-repo config.root", async () => {
+    const parentDir = mkdtempSync(path.join(os.tmpdir(), "kanon-sec-"));
+    tempDirs.push(parentDir);
+    writeFileSync(
+      path.join(parentDir, "secret.css"),
+      ":root { --leaked-outside-token: #ff00ff; }\n",
+      "utf8",
+    );
+    writeFileSync(
+      path.join(parentDir, "outside.tsx"),
+      'export function Secret() { return <div className="bg-(--leaked-tsx)" />; }\n',
+      "utf8",
+    );
+
+    const repoDir = path.join(parentDir, "repo");
+    mkdirSync(path.join(repoDir, "src/styles"), { recursive: true });
+    mkdirSync(path.join(repoDir, "src/views"), { recursive: true });
+    writeFileSync(
+      path.join(repoDir, "src/styles/global.css"),
+      [
+        '@import "../../../secret.css";',
+        '@import "./l1/styles/global.css";',
+        '@import "./l2/styles/global.css";',
+        ":root { --local: #111; }",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(repoDir, "src/views/App.tsx"),
+      'export function App() { return <div style={{ color: "var(--local)" }} />; }\n',
+      "utf8",
+    );
+
+    // Best-effort symlink setup (skipped cleanly on Windows hosts without symlink privileges)
+    try {
+      symlinkSync("..", path.join(repoDir, "src/styles/l1"), "dir");
+      symlinkSync("..", path.join(repoDir, "src/styles/l2"), "dir");
+      symlinkSync(
+        path.join(parentDir, "outside.tsx"),
+        path.join(repoDir, "src/views/linked.tsx"),
+        "file",
+      );
+    } catch {
+      // Windows EPERM without Developer Mode
+    }
+
+    const res = await scanRepository(repoDir, KanonConfigSchema.parse({}));
+    expect(res.inventory.cssTokens.map((t) => t.name)).toEqual(["--local"]);
+    expect(res.inventory.cssTokens.map((t) => t.name)).not.toContain("--leaked-outside-token");
+    expect(res.inventory.files.map((f) => f.file)).not.toContain("src/views/linked.tsx");
+
+    // Out-of-boundary config.root is rejected loudly with KANON_INVALID_CONFIG
+    await expect(scanRepository(repoDir, KanonConfigSchema.parse({ root: ".." }))).rejects.toThrow(
+      KanonError,
+    );
   });
 });

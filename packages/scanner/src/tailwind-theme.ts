@@ -176,18 +176,76 @@ function buildDefaultTailwindV4Tokens(): Set<string> {
 
 export const TAILWIND_V4_DEFAULT_THEME_TOKENS: ReadonlySet<string> = buildDefaultTailwindV4Tokens();
 
+// Canonical Tailwind v4 theme namespaces ordered longest-first so resetting `--font-*`
+// never clears `--font-weight-*` and resetting `--text-*` never clears `--text-shadow-*`.
+const CANONICAL_THEME_NAMESPACES = [
+  "--default-mono-font-variation-settings",
+  "--default-mono-font-feature-settings",
+  "--default-font-variation-settings",
+  "--default-font-feature-settings",
+  "--default-transition-timing-function",
+  "--default-transition-duration",
+  "--default-mono-font-family",
+  "--default-font-family",
+  "--inset-shadow-",
+  "--drop-shadow-",
+  "--text-shadow-",
+  "--font-weight-",
+  "--perspective-",
+  "--breakpoint-",
+  "--container-",
+  "--tracking-",
+  "--leading-",
+  "--animate-",
+  "--spacing-",
+  "--aspect-",
+  "--radius-",
+  "--shadow-",
+  "--color-",
+  "--font-",
+  "--text-",
+  "--blur-",
+  "--ease-",
+] as const;
+
+function getCanonicalThemeNamespace(token: string): string | undefined {
+  if (token === "--spacing") {
+    return "--spacing-";
+  }
+  for (const ns of CANONICAL_THEME_NAMESPACES) {
+    if (token === ns || token.startsWith(ns)) {
+      return ns;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Checks whether a theme custom property is cleared by an `@theme { --<ns>-*: initial; }` reset.
+ * Checks whether a theme custom property is cleared by an `@theme { --<ns>-*: initial; }` reset
+ * without letting shorter namespaces (`--font-`, `--text-`, `--shadow-`) bleed into distinct
+ * longer namespaces (`--font-weight-`, `--text-shadow-`, `--inset-shadow-`).
  */
-function isTokenResetByNamespaces(token: string, resetNamespaces: ReadonlySet<string>): boolean {
+export function isTokenResetByNamespaces(
+  token: string,
+  resetNamespaces: ReadonlySet<string>,
+): boolean {
   if (resetNamespaces.size === 0) {
     return false;
   }
   if (resetNamespaces.has("--")) {
     return true;
   }
+  const canonicalNs = getCanonicalThemeNamespace(token);
   for (const prefix of resetNamespaces) {
-    if (token.startsWith(prefix)) {
+    if (canonicalNs !== undefined) {
+      if (prefix === canonicalNs) {
+        return true;
+      }
+      // Sub-namespace reset within the same canonical namespace (e.g. `--color-red-*: initial`)
+      if (prefix.startsWith(canonicalNs) && token.startsWith(prefix)) {
+        return true;
+      }
+    } else if (token.startsWith(prefix)) {
       return true;
     }
   }
@@ -195,17 +253,22 @@ function isTokenResetByNamespaces(token: string, resetNamespaces: ReadonlySet<st
 }
 
 /**
- * Returns the active Tailwind v4 default theme token set after applying any `@theme` namespace resets.
+ * Returns the active Tailwind v4 theme token set after applying wildcard namespace resets
+ * (`--<ns>-*: initial`) and single-token resets (`--color-blue-500: initial`).
  */
 export function filterThemeTokensWithResets(
   baseThemeTokens: ReadonlySet<string>,
   resetNamespaces: ReadonlySet<string>,
+  resetTokens?: ReadonlySet<string>,
 ): Set<string> {
-  if (resetNamespaces.size === 0) {
+  if (resetNamespaces.size === 0 && (!resetTokens || resetTokens.size === 0)) {
     return new Set(baseThemeTokens);
   }
   const filtered = new Set<string>();
   for (const token of baseThemeTokens) {
+    if (resetTokens?.has(token)) {
+      continue;
+    }
     if (!isTokenResetByNamespaces(token, resetNamespaces)) {
       filtered.add(token);
     }
@@ -246,6 +309,8 @@ const BG_BUILTIN_UTILITIES = new Set([
   "cover",
   "contain",
   "bottom",
+  "bottom-left",
+  "bottom-right",
   "center",
   "left",
   "left-bottom",
@@ -254,6 +319,8 @@ const BG_BUILTIN_UTILITIES = new Set([
   "right-bottom",
   "right-top",
   "top",
+  "top-left",
+  "top-right",
   "repeat",
   "no-repeat",
   "repeat-x",
@@ -338,10 +405,11 @@ const ROUNDED_BUILTIN_VALUES = new Set(["none", "full", "inherit", "initial"]);
 
 const SHADOW_BUILTIN_UTILITIES = new Set(["none", "initial", ...COLOR_KEYWORDS]);
 
+// Ordered longest-first per prefix family so `border-t-*`, `ring-offset-*`, and `inset-shadow-*`
+// are matched before shorter prefixes (`border`, `ring`, `shadow`).
 const COLOR_UTILITY_PREFIXES = [
   "bg",
   "text",
-  "border",
   "border-x",
   "border-y",
   "border-t",
@@ -350,8 +418,9 @@ const COLOR_UTILITY_PREFIXES = [
   "border-l",
   "border-s",
   "border-e",
-  "ring",
+  "border",
   "ring-offset",
+  "ring",
   "outline",
   "fill",
   "stroke",
@@ -362,8 +431,8 @@ const COLOR_UTILITY_PREFIXES = [
   "accent",
   "caret",
   "divide",
-  "shadow",
   "inset-shadow",
+  "shadow",
   "placeholder",
 ] as const;
 
@@ -436,25 +505,34 @@ export function checkUndefinedThemeUtility(
   rawClassToken: string,
   effectiveThemeTokens: ReadonlySet<string>,
   knownCssClasses: ReadonlySet<string>,
+  knownUtilityPrefixes?: ReadonlySet<string>,
 ): UtilityThemeCheckResult | undefined {
   const coreWithMod = stripTailwindVariants(rawClassToken);
-  if (
-    !coreWithMod ||
-    coreWithMod.startsWith("-") ||
-    coreWithMod.includes("[") ||
-    coreWithMod.includes("(") ||
-    coreWithMod.includes("${")
-  ) {
+  if (!coreWithMod || coreWithMod.startsWith("-") || coreWithMod.includes("${")) {
     return undefined;
   }
 
+  // Strip opacity/line-height modifiers first so `bg-missing/[0.8]` or `text-foo/(--lh)`
+  // can still be checked instead of bailing out early on `[` / `(` inside the modifier.
   const core = stripUtilityModifier(coreWithMod);
+  if (!core || core.includes("[") || core.includes("(") || core.includes("${")) {
+    return undefined;
+  }
+
   if (knownCssClasses.has(core) || knownCssClasses.has(coreWithMod)) {
     return undefined;
   }
+  if (knownUtilityPrefixes) {
+    for (const prefix of knownUtilityPrefixes) {
+      if (core.startsWith(prefix)) {
+        return undefined;
+      }
+    }
+  }
 
-  // Only inspect clean lowercase kebab-case utility values to avoid false positives on non-TW strings
-  const validValue = /^[a-z0-9][a-z0-9-]*$/;
+  // Only inspect complete lowercase kebab-case utility values (no trailing hyphen) to avoid
+  // false positives on non-TW strings or template-literal fragments like `bg-chart-${i}`.
+  const validValue = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
 
   if (core.startsWith("text-")) {
     const val = core.slice("text-".length);
@@ -585,10 +663,13 @@ export function resolveUtilityThemeTokens(
   definedThemeTokens: ReadonlySet<string>,
 ): { utility: string; themeTokens: string[] } | undefined {
   const coreWithMod = stripTailwindVariants(rawClassToken);
-  if (!coreWithMod || coreWithMod.includes("[") || coreWithMod.includes("(")) {
+  if (!coreWithMod) {
     return undefined;
   }
   const core = stripUtilityModifier(coreWithMod);
+  if (!core || core.includes("[") || core.includes("(")) {
+    return undefined;
+  }
   const matched: string[] = [];
 
   for (const prefix of COLOR_UTILITY_PREFIXES) {

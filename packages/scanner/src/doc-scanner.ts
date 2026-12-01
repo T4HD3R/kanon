@@ -87,8 +87,12 @@ export function detectTableColumnMap(headerCells: readonly string[]): TableColum
  * along with exact 1-based line numbers so Kanon can detect silent light and dark doc-to-code drift.
  * Ignores Markdown fenced code blocks (` ``` ` / `~~~`) and supports flexible column layouts.
  */
-export function scanDesignDoc(absPath: string, relPath: string): DocTokenRecord[] {
-  const text = readFileSync(absPath, "utf8");
+export function scanDesignDoc(
+  absPath: string,
+  relPath: string,
+  preloadedText?: string,
+): DocTokenRecord[] {
+  const text = preloadedText ?? readFileSync(absPath, "utf8");
   const seen = new Map<string, DocTokenRecord>();
   const lines = text.split(/\r?\n/);
 

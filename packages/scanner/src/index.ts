@@ -12,6 +12,7 @@ import {
   type Inventory,
   KANON_PATHS,
   type KanonConfig,
+  KanonError,
   type PrimitiveRecord,
   type SourceLocation,
   type TokenReferenceRecord,
@@ -21,12 +22,18 @@ import {
 import { glob } from "tinyglobby";
 import { type BrokenAssetFinding, evaluateRules, matchShadowPrimitive } from "./check.js";
 import {
+  resolvePrimitiveInternalImports,
   scanPrimitiveFile,
-  scanPrimitiveInternalImports,
   scanSourceFile,
   type UiImportContext,
 } from "./code-scanner.js";
-import { findWorkspaceRoot, loadPathAliases, resolveRealPath } from "./config-discovery.js";
+import {
+  findWorkspaceRoot,
+  isWithinDirectory,
+  isWithinOrEqualDirectory,
+  loadPathAliases,
+  resolveRealPath,
+} from "./config-discovery.js";
 import { renderContextMarkdown, resolvePrimitiveImportPath } from "./context-renderer.js";
 import { scanCssGraph } from "./css-scanner.js";
 import { scanDesignDoc } from "./doc-scanner.js";
@@ -192,48 +199,62 @@ export async function scanRepository(
   options?: ScanRepositoryOptions,
 ): Promise<ScanResult> {
   const start = performance.now();
-  const rootDir = path.resolve(cwd, config.root);
-  const workspaceRoot = findWorkspaceRoot(rootDir);
+  // Always derive the trust boundary from the caller-supplied `cwd`, never from untrusted `config.root`
+  const absCwd = path.resolve(cwd);
+  const workspaceRoot = findWorkspaceRoot(absCwd);
+  const rootDir = path.resolve(absCwd, config.root);
+  if (!isWithinOrEqualDirectory(workspaceRoot, rootDir)) {
+    throw new KanonError(
+      "KANON_INVALID_CONFIG",
+      `Configured root "${config.root}" resolves outside repository boundary "${resolveRealPath(workspaceRoot)}".`,
+      { hint: 'Set "root" in .kanon/config.json to a relative directory inside this workspace.' },
+    );
+  }
   const uiDirAbs = path.resolve(rootDir, config.uiDir);
   const uiDirNorm = config.uiDir.replace(/\\/g, "/").replace(/\/+$/, "");
 
   // 1. Scan CSS entry graph (entry + extra entries + recursive local/package @imports) via LightningCSS
-  const cssResult = scanCssGraph(rootDir, [config.cssEntry, ...config.cssEntries]);
+  const cssResult = scanCssGraph(rootDir, [config.cssEntry, ...config.cssEntries], workspaceRoot);
   const hasCss = cssResult.cssFiles.length > 0;
   const definedTokens = new Set<string>(cssResult.definedTokens);
   const tokenReferences: TokenReferenceRecord[] = [...cssResult.tokenReferences];
   const invalidIgnores: InvalidIgnoreRecord[] = [...cssResult.invalidIgnores];
 
-  // 2. Scan DESIGN.md (if present) for doc-to-code token drift checks
+  // 2. Scan DESIGN.md once (if present and inside workspace boundary) for doc-to-code token drift checks
   const docAbsPath = path.resolve(rootDir, config.designDoc);
-  const hasDoc = existsSync(docAbsPath);
-  const docTokens = hasDoc ? scanDesignDoc(docAbsPath, config.designDoc) : [];
-  const managedDocBlockRange = hasDoc
-    ? getManagedTokenBlockLineRange(readFileSync(docAbsPath, "utf8"))
-    : undefined;
+  const hasDoc = isWithinDirectory(workspaceRoot, docAbsPath) && isExistingFile(docAbsPath);
+  const docText = hasDoc ? readFileSync(docAbsPath, "utf8") : undefined;
+  const docTokens =
+    hasDoc && docText !== undefined ? scanDesignDoc(docAbsPath, config.designDoc, docText) : [];
+  const managedDocBlockRange =
+    hasDoc && docText !== undefined ? getManagedTokenBlockLineRange(docText) : undefined;
 
-  // 3. Scan installed UI primitives via tinyglobby + oxc-parser (excluding barrel index.* files)
-  const primitivePaths = existsSync(uiDirAbs)
-    ? await glob(["**/*.{ts,tsx,js,jsx}"], {
-        cwd: uiDirAbs,
-        absolute: true,
-        ignore: [
-          "**/*.test.*",
-          "**/*.spec.*",
-          "**/*.stories.*",
-          "index.ts",
-          "index.tsx",
-          "index.js",
-          "index.jsx",
-        ],
-      })
-    : [];
+  // 3. Scan installed UI primitives in a single oxc-parser pass (no symlink escapes, no barrel index.*)
+  const primitivePaths =
+    isWithinOrEqualDirectory(workspaceRoot, uiDirAbs) && existsSync(uiDirAbs)
+      ? (
+          await glob(["**/*.{ts,tsx,js,jsx}"], {
+            cwd: uiDirAbs,
+            absolute: true,
+            followSymbolicLinks: false,
+            ignore: [
+              "**/*.test.*",
+              "**/*.spec.*",
+              "**/*.stories.*",
+              "index.ts",
+              "index.tsx",
+              "index.js",
+              "index.jsx",
+            ],
+          })
+        ).filter((absPath) => isWithinDirectory(workspaceRoot, absPath))
+      : [];
 
   const primitiveResults = primitivePaths
     .toSorted()
     .map((absPath) => scanPrimitiveFile(rootDir, absPath));
   const primitives: PrimitiveRecord[] = [];
-  const primitiveAbsByName = new Map<string, string>();
+  const primitiveResultByName = new Map<string, (typeof primitiveResults)[number]>();
   const exportToPrimitive = new Map<string, string>();
   for (const r of primitiveResults) {
     for (const tok of r.definedInlineTokens) {
@@ -246,7 +267,7 @@ export async function scanRepository(
     }
     r.record.importSpecifier = resolvePrimitiveImportPath(r.record.file, config);
     primitives.push(r.record);
-    primitiveAbsByName.set(r.record.name, r.absPath);
+    primitiveResultByName.set(r.record.name, r);
     for (const expName of r.record.exports) {
       if (!exportToPrimitive.has(expName)) {
         exportToPrimitive.set(expName, r.record.name);
@@ -256,7 +277,7 @@ export async function scanRepository(
   const primitiveByName = new Map(primitives.map((p) => [p.name, p]));
   const knownPrimitiveNames = new Set(primitiveByName.keys());
 
-  // 4. Build import context and scan inter-primitive imports inside uiDir
+  // 4. Build import context and resolve inter-primitive dependencies from pass-1 AST imports
   const pathAliases = loadPathAliases(rootDir);
   const uiImportCtx: UiImportContext = {
     rootDir,
@@ -271,11 +292,17 @@ export async function scanRepository(
   const primitiveDeps = new Map<string, string[]>();
   const internalImporters = new Map<string, Set<string>>();
   for (const prim of primitives) {
-    const absPath = primitiveAbsByName.get(prim.name);
-    if (!absPath) {
+    const scanRes = primitiveResultByName.get(prim.name);
+    if (!scanRes) {
       continue;
     }
-    const deps = scanPrimitiveInternalImports(absPath, uiImportCtx);
+    const deps = resolvePrimitiveInternalImports(
+      scanRes.rawImports,
+      scanRes.rawReExports,
+      scanRes.absPath,
+      prim.name,
+      uiImportCtx,
+    );
     primitiveDeps.set(prim.name, deps);
     for (const depName of deps) {
       const set = internalImporters.get(depName) ?? new Set<string>();
@@ -284,7 +311,7 @@ export async function scanRepository(
     }
   }
 
-  // 5. Scan application source files (excluding UI primitives directory)
+  // 5. Scan application source files (excluding UI primitives directory and external symlinks)
   const ignorePatterns = [...config.exclude];
   if (!uiDirNorm.startsWith("..")) {
     ignorePatterns.push(`${uiDirNorm}/**`);
@@ -293,12 +320,16 @@ export async function scanRepository(
   const rawSourcePaths = await glob(config.include, {
     cwd: rootDir,
     absolute: true,
+    followSymbolicLinks: false,
     ignore: ignorePatterns,
   });
 
   const uiDirKey = normalizeFsPath(uiDirAbs);
   const uiDirPrefix = `${uiDirKey}${path.sep}`;
   const sourcePaths = rawSourcePaths.filter((absPath) => {
+    if (!isWithinDirectory(workspaceRoot, absPath)) {
+      return false;
+    }
     const resolved = normalizeFsPath(absPath);
     return resolved !== uiDirKey && !resolved.startsWith(uiDirPrefix);
   });
@@ -323,6 +354,7 @@ export async function scanRepository(
     {
       utility: string;
       expectedToken: string;
+      candidateTokens: string[];
       namespace: string;
       file: string;
       locations: SourceLocation[];
@@ -349,6 +381,89 @@ export async function scanRepository(
     fileEntry.utilities.add(utility);
     fileEntry.lines.add(line);
   };
+
+  const inspectUtilityClassTokens = (
+    relFile: string,
+    tokens: ReadonlyArray<{
+      value: string;
+      line: number;
+      column: number;
+      endLine: number;
+      endColumn: number;
+      ignoredShadowUi?: boolean;
+      ignoredUndefinedUtility?: boolean;
+    }>,
+    collectShadowCustomClasses: boolean,
+  ) => {
+    for (const tok of tokens) {
+      if (
+        collectShadowCustomClasses &&
+        !tok.ignoredShadowUi &&
+        cssResult.customClasses.has(tok.value)
+      ) {
+        const list = customClassLocations.get(tok.value) ?? [];
+        list.push({
+          file: relFile,
+          line: tok.line,
+          column: tok.column,
+          endLine: tok.endLine,
+          endColumn: tok.endColumn,
+        });
+        customClassLocations.set(tok.value, list);
+      }
+
+      if (cssResult.themeTokens.size > 0) {
+        const resolvedUtil = resolveUtilityThemeTokens(tok.value, cssResult.themeTokens);
+        if (resolvedUtil) {
+          for (const themeTok of resolvedUtil.themeTokens) {
+            recordTokenUtility(themeTok, resolvedUtil.utility, relFile, tok.line);
+            const aliasedTargets = cssResult.themeAliases.get(themeTok);
+            if (aliasedTargets) {
+              for (const underlying of aliasedTargets) {
+                recordTokenUtility(underlying, resolvedUtil.utility, relFile, tok.line);
+              }
+            }
+          }
+        }
+      }
+
+      if (shouldCheckUndefinedUtilities && !tok.ignoredUndefinedUtility) {
+        const undef = checkUndefinedThemeUtility(
+          tok.value,
+          cssResult.themeTokens,
+          cssResult.knownCssClasses,
+          cssResult.knownUtilityPrefixes,
+        );
+        if (undef) {
+          const key = `${relFile}::${undef.utility}`;
+          let bucket = undefinedUtilityMap.get(key);
+          if (!bucket) {
+            bucket = {
+              utility: undef.utility,
+              expectedToken: undef.expectedToken,
+              candidateTokens: undef.candidateTokens,
+              namespace: undef.namespace,
+              file: relFile,
+              locations: [],
+            };
+            undefinedUtilityMap.set(key, bucket);
+          }
+          bucket.locations.push({
+            file: relFile,
+            line: tok.line,
+            column: tok.column,
+            endLine: tok.endLine,
+            endColumn: tok.endColumn,
+          });
+        }
+      }
+    }
+  };
+
+  // Include UI primitive files in `@theme` utility usage tracking (`inspect --<token>`) and undefined-utility checks
+  for (const primRes of primitiveResults) {
+    inspectUtilityClassTokens(primRes.relPath, primRes.classTokens, false);
+  }
 
   for (const absPath of sourcePaths.toSorted()) {
     const contribution = scanSourceFile(absPath, uiImportCtx);
@@ -389,68 +504,7 @@ export async function scanRepository(
       arbitraryMap.set(arb.value, entry);
     }
 
-    for (const tok of contribution.classTokens) {
-      if (!tok.ignoredShadowUi && cssResult.customClasses.has(tok.value)) {
-        const list = customClassLocations.get(tok.value) ?? [];
-        list.push({
-          file: contribution.record.file,
-          line: tok.line,
-          column: tok.column,
-          endLine: tok.endLine,
-          endColumn: tok.endColumn,
-        });
-        customClassLocations.set(tok.value, list);
-      }
-
-      if (cssResult.themeTokens.size > 0) {
-        const resolvedUtil = resolveUtilityThemeTokens(tok.value, cssResult.themeTokens);
-        if (resolvedUtil) {
-          for (const themeTok of resolvedUtil.themeTokens) {
-            recordTokenUtility(themeTok, resolvedUtil.utility, contribution.record.file, tok.line);
-            const aliasedTargets = cssResult.themeAliases.get(themeTok);
-            if (aliasedTargets) {
-              for (const underlying of aliasedTargets) {
-                recordTokenUtility(
-                  underlying,
-                  resolvedUtil.utility,
-                  contribution.record.file,
-                  tok.line,
-                );
-              }
-            }
-          }
-        }
-      }
-
-      if (shouldCheckUndefinedUtilities && !tok.ignoredUndefinedUtility) {
-        const undef = checkUndefinedThemeUtility(
-          tok.value,
-          cssResult.themeTokens,
-          cssResult.knownCssClasses,
-        );
-        if (undef) {
-          const key = `${contribution.record.file}::${undef.utility}`;
-          let bucket = undefinedUtilityMap.get(key);
-          if (!bucket) {
-            bucket = {
-              utility: undef.utility,
-              expectedToken: undef.expectedToken,
-              namespace: undef.namespace,
-              file: contribution.record.file,
-              locations: [],
-            };
-            undefinedUtilityMap.set(key, bucket);
-          }
-          bucket.locations.push({
-            file: contribution.record.file,
-            line: tok.line,
-            column: tok.column,
-            endLine: tok.endLine,
-            endColumn: tok.endColumn,
-          });
-        }
-      }
-    }
+    inspectUtilityClassTokens(contribution.record.file, contribution.classTokens, true);
   }
 
   // 6. Resolve transitive primitive reachability from application code
@@ -553,6 +607,7 @@ export async function scanRepository(
       const rec: UndefinedUtilityRecord = {
         utility: bucket.utility,
         expectedToken: bucket.expectedToken,
+        candidateTokens: bucket.candidateTokens,
         namespace: bucket.namespace,
         file: bucket.file,
         line: first?.line ?? 1,
