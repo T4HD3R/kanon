@@ -1,10 +1,19 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
 import {
+  getBuiltinCanon,
+  loadLockedCanonFromRepo,
+  loadShellLockFile,
+  verifyLockedShells,
+} from "@kanon-ui/compiler";
+import {
   type ArbitraryValueRecord,
   AssetManifestSchema,
+  type CachedFileMeta,
+  type CanonManifest,
   ComponentsJsonSchema,
   type CustomCssClassRecord,
   type Diagnostic,
@@ -13,6 +22,7 @@ import {
   KANON_PATHS,
   type KanonConfig,
   KanonError,
+  type PrimitiveKind,
   type PrimitiveRecord,
   type SourceLocation,
   type TokenReferenceRecord,
@@ -22,6 +32,9 @@ import {
 import { glob } from "tinyglobby";
 import { type BrokenAssetFinding, evaluateRules, matchShadowPrimitive } from "./check.js";
 import {
+  type FileScanContribution,
+  type LocatedMatch,
+  type PrimitiveScanResult,
   resolvePrimitiveInternalImports,
   scanPrimitiveFile,
   scanSourceFile,
@@ -41,11 +54,25 @@ import { getManagedTokenBlockLineRange } from "./doc-sync.js";
 import { checkUndefinedThemeUtility, resolveUtilityThemeTokens } from "./tailwind-theme.js";
 
 export {
+  inferRepositorySurface,
+  type RunAutopsyOptions,
+  renderAutopsyMarkdown,
+  renderAutopsySvg,
+  renderAutopsyTerminalCard,
+  runAutopsy,
+} from "./autopsy.js";
+export {
   applyBaseline,
   type BaselineDiff,
   type BaselineOptions,
   createBaseline,
 } from "./baseline.js";
+export {
+  type CachedFileEntry,
+  type IncrementalScanOptions,
+  type IncrementalScanResult,
+  scanRepositoryIncremental,
+} from "./cache.js";
 export { type BrokenAssetFinding, evaluateRules } from "./check.js";
 export {
   assertWithinBoundary,
@@ -89,6 +116,7 @@ export {
   inspectTarget,
 } from "./inspect.js";
 export { renderSarifReport, type SarifLog, type SarifRenderOptions } from "./sarif-reporter.js";
+export { evaluateV2Rules, type V2EvaluateContext } from "./v2-rules.js";
 
 export interface ScanResult {
   inventory: Inventory;
@@ -98,7 +126,28 @@ export interface ScanResult {
 
 export interface ScanRepositoryOptions {
   /** Override whether a missing `config.cssEntry` should emit `kanon/missing-css-entry`. */
-  expectCssEntry?: boolean;
+  expectCssEntry?: boolean | undefined;
+  /** Internal hook used by `scanRepositoryIncremental` to reuse unchanged file AST results. */
+  resolveCachedFile?:
+    | ((
+        relPath: string,
+        absPath: string,
+        primitivesSignature: string,
+      ) =>
+        | { hit: FileScanContribution }
+        | { missSource: string; cacheMeta: CachedFileMeta }
+        | undefined)
+    | undefined;
+  /** Internal hook used by `scanRepositoryIncremental` to persist newly scanned file AST results. */
+  recordScannedFile?:
+    | ((
+        relPath: string,
+        absPath: string,
+        contribution: FileScanContribution,
+        precomputedMeta?: CachedFileMeta,
+        sourceText?: string,
+      ) => void)
+    | undefined;
 }
 
 function hasDeclaredComponentsCss(rootDir: string): boolean {
@@ -189,9 +238,75 @@ function validateAssetManifest(
   return broken;
 }
 
+function resolveActiveCanonManifest(
+  absCwd: string,
+  workspaceRoot: string,
+  config: KanonConfig,
+): CanonManifest | undefined {
+  const locked = loadLockedCanonFromRepo(absCwd, workspaceRoot);
+  if (locked) {
+    return locked;
+  }
+  if (config.canon) {
+    return getBuiltinCanon(config.canon);
+  }
+  return undefined;
+}
+
+async function scanComponentDirRecords(
+  rootDir: string,
+  workspaceRoot: string,
+  dirAbs: string,
+  kind: PrimitiveKind,
+  config: KanonConfig,
+): Promise<{
+  results: PrimitiveScanResult[];
+  records: PrimitiveRecord[];
+  exportToStem: Map<string, string>;
+}> {
+  if (!isWithinOrEqualDirectory(workspaceRoot, dirAbs) || !existsSync(dirAbs)) {
+    return { results: [], records: [], exportToStem: new Map() };
+  }
+  const paths = (
+    await glob(["**/*.{ts,tsx,js,jsx}"], {
+      cwd: dirAbs,
+      absolute: true,
+      followSymbolicLinks: false,
+      ignore: [
+        "**/*.test.*",
+        "**/*.spec.*",
+        "**/*.stories.*",
+        "index.ts",
+        "index.tsx",
+        "index.js",
+        "index.jsx",
+      ],
+    })
+  ).filter((absPath) => isWithinDirectory(workspaceRoot, absPath));
+
+  const results = paths.toSorted().map((absPath) => scanPrimitiveFile(rootDir, absPath, kind));
+  const records: PrimitiveRecord[] = [];
+  const exportToStem = new Map<string, string>();
+
+  for (const r of results) {
+    if (!r.record) {
+      continue;
+    }
+    r.record.importSpecifier = resolvePrimitiveImportPath(r.record.file, config);
+    records.push(r.record);
+    for (const expName of r.record.exports) {
+      if (!exportToStem.has(expName)) {
+        exportToStem.set(expName, r.record.name);
+      }
+    }
+  }
+
+  return { results, records, exportToStem };
+}
+
 /**
  * Scans a frontend repository using tinyglobby + oxc-parser + lightningcss
- * and evaluates deterministic Kanon rules. Fully read-only.
+ * and evaluates deterministic Kanon engineering + v2 Surface Physics / Anti-Slop rules.
  */
 export async function scanRepository(
   cwd: string,
@@ -199,7 +314,6 @@ export async function scanRepository(
   options?: ScanRepositoryOptions,
 ): Promise<ScanResult> {
   const start = performance.now();
-  // Always derive the trust boundary from the caller-supplied `cwd`, never from untrusted `config.root`
   const absCwd = path.resolve(cwd);
   const workspaceRoot = findWorkspaceRoot(absCwd);
   const rootDir = path.resolve(absCwd, config.root);
@@ -212,15 +326,18 @@ export async function scanRepository(
   }
   const uiDirAbs = path.resolve(rootDir, config.uiDir);
   const uiDirNorm = config.uiDir.replace(/\\/g, "/").replace(/\/+$/, "");
+  const shellDirAbs = path.resolve(rootDir, config.shellDir);
+  const shellDirNorm = config.shellDir.replace(/\\/g, "/").replace(/\/+$/, "");
+  const compositeDirsAbs = config.compositeDirs.map((d) => path.resolve(rootDir, d));
 
-  // 1. Scan CSS entry graph (entry + extra entries + recursive local/package @imports) via LightningCSS
+  // 1. Scan CSS entry graph via LightningCSS
   const cssResult = scanCssGraph(rootDir, [config.cssEntry, ...config.cssEntries], workspaceRoot);
   const hasCss = cssResult.cssFiles.length > 0;
   const definedTokens = new Set<string>(cssResult.definedTokens);
   const tokenReferences: TokenReferenceRecord[] = [...cssResult.tokenReferences];
   const invalidIgnores: InvalidIgnoreRecord[] = [...cssResult.invalidIgnores];
 
-  // 2. Scan DESIGN.md once (if present and inside workspace boundary) for doc-to-code token drift checks
+  // 2. Scan DESIGN.md once (if present and inside workspace boundary)
   const docAbsPath = path.resolve(rootDir, config.designDoc);
   const hasDoc = isWithinDirectory(workspaceRoot, docAbsPath) && isExistingFile(docAbsPath);
   const docText = hasDoc ? readFileSync(docAbsPath, "utf8") : undefined;
@@ -229,55 +346,73 @@ export async function scanRepository(
   const managedDocBlockRange =
     hasDoc && docText !== undefined ? getManagedTokenBlockLineRange(docText) : undefined;
 
-  // 3. Scan installed UI primitives in a single oxc-parser pass (no symlink escapes, no barrel index.*)
-  const primitivePaths =
-    isWithinOrEqualDirectory(workspaceRoot, uiDirAbs) && existsSync(uiDirAbs)
-      ? (
-          await glob(["**/*.{ts,tsx,js,jsx}"], {
-            cwd: uiDirAbs,
-            absolute: true,
-            followSymbolicLinks: false,
-            ignore: [
-              "**/*.test.*",
-              "**/*.spec.*",
-              "**/*.stories.*",
-              "index.ts",
-              "index.tsx",
-              "index.js",
-              "index.jsx",
-            ],
-          })
-        ).filter((absPath) => isWithinDirectory(workspaceRoot, absPath))
-      : [];
+  // 3. Scan installed UI primitives, Surface AppShells, and Composites
+  const primScan = await scanComponentDirRecords(
+    rootDir,
+    workspaceRoot,
+    uiDirAbs,
+    "primitive",
+    config,
+  );
+  const shellScan =
+    normalizeFsPath(shellDirAbs) !== normalizeFsPath(uiDirAbs)
+      ? await scanComponentDirRecords(rootDir, workspaceRoot, shellDirAbs, "shell", config)
+      : { results: [], records: [], exportToStem: new Map<string, string>() };
 
-  const primitiveResults = primitivePaths
-    .toSorted()
-    .map((absPath) => scanPrimitiveFile(rootDir, absPath));
-  const primitives: PrimitiveRecord[] = [];
-  const primitiveResultByName = new Map<string, (typeof primitiveResults)[number]>();
-  const exportToPrimitive = new Map<string, string>();
+  const compositeResults: PrimitiveScanResult[] = [];
+  const composites: PrimitiveRecord[] = [];
+  const exportToComposite = new Map<string, string>();
+  const distinctCompositeDirs = compositeDirsAbs.filter(
+    (compDirAbs) =>
+      normalizeFsPath(compDirAbs) !== normalizeFsPath(uiDirAbs) &&
+      normalizeFsPath(compDirAbs) !== normalizeFsPath(shellDirAbs),
+  );
+  const compositeScans = await Promise.all(
+    distinctCompositeDirs.map((compDirAbs) =>
+      scanComponentDirRecords(rootDir, workspaceRoot, compDirAbs, "composite", config),
+    ),
+  );
+  for (const cScan of compositeScans) {
+    compositeResults.push(...cScan.results);
+    composites.push(...cScan.records);
+    for (const [k, v] of cScan.exportToStem) {
+      if (!exportToComposite.has(k)) {
+        exportToComposite.set(k, v);
+      }
+    }
+  }
+
+  const primitiveResults = primScan.results;
+  const primitives = primScan.records;
+  const shells = shellScan.records;
+  const primitiveResultByName = new Map<string, PrimitiveScanResult>();
   for (const r of primitiveResults) {
+    if (r.record) {
+      primitiveResultByName.set(r.record.name, r);
+    }
+  }
+
+  // Only aggregate tokens/refs from `uiDir` and `shellDir` here; `compositeDirs` files remain in
+  // `sourcePaths` below so they receive full v1/v2 scanning AND count toward UI primitive usage.
+  for (const r of [...primitiveResults, ...shellScan.results]) {
     for (const tok of r.definedInlineTokens) {
       definedTokens.add(tok);
     }
     tokenReferences.push(...r.tokenReferences);
     invalidIgnores.push(...r.invalidIgnores);
-    if (!r.record) {
-      continue;
-    }
-    r.record.importSpecifier = resolvePrimitiveImportPath(r.record.file, config);
-    primitives.push(r.record);
-    primitiveResultByName.set(r.record.name, r);
-    for (const expName of r.record.exports) {
-      if (!exportToPrimitive.has(expName)) {
-        exportToPrimitive.set(expName, r.record.name);
-      }
-    }
   }
+
   const primitiveByName = new Map(primitives.map((p) => [p.name, p]));
   const knownPrimitiveNames = new Set(primitiveByName.keys());
+  const knownShellNames = new Set(shells.map((s) => s.name));
+  const knownCompositeNames = new Set(composites.map((c) => c.name));
 
-  // 4. Build import context and resolve inter-primitive dependencies from pass-1 AST imports
+  // 4. Resolve active Canon & Shell Lock context
+  const activeCanon = resolveActiveCanonManifest(absCwd, workspaceRoot, config);
+  const lockFile = loadShellLockFile(absCwd, workspaceRoot);
+  const shellViolations = verifyLockedShells(rootDir, lockFile, workspaceRoot);
+
+  // 5. Build import context and resolve inter-primitive dependencies
   const pathAliases = loadPathAliases(rootDir);
   const uiImportCtx: UiImportContext = {
     rootDir,
@@ -286,8 +421,40 @@ export async function scanRepository(
     uiImportAliases: config.uiImportAliases,
     pathAliases,
     knownPrimitives: knownPrimitiveNames,
-    exportToPrimitive,
+    exportToPrimitive: primScan.exportToStem,
+    primitiveByName,
+    shellDirAbs,
+    shellDirNorm,
+    knownShells: knownShellNames,
+    exportToShell: shellScan.exportToStem,
+    compositeDirsAbs,
+    knownComposites: knownCompositeNames,
+    exportToComposite,
+    routeDirPrefixes: config.routeDirs,
+    maxNestedCardDepth: activeCanon?.spatial.maxBorderedCardNestingDepth ?? 1,
+    maxSizesPerComponent: activeCanon?.typography.maxSizesPerComponent ?? 4,
   };
+
+  const primitivesSignature = createHash("sha256")
+    .update(
+      JSON.stringify({
+        prims: primitives.map((p) => [
+          p.name,
+          p.file,
+          p.dialect,
+          p.exports,
+          p.variants,
+          p.componentVariants,
+        ]),
+        shells: shells.map((s) => [s.name, s.file, s.exports, s.slots]),
+        composites: composites.map((c) => [c.name, c.file, c.exports]),
+        pathAliases,
+        maxDepth: uiImportCtx.maxNestedCardDepth,
+        maxSizes: uiImportCtx.maxSizesPerComponent,
+      }),
+    )
+    .digest("hex")
+    .slice(0, 24);
 
   const primitiveDeps = new Map<string, string[]>();
   const internalImporters = new Map<string, Set<string>>();
@@ -311,10 +478,14 @@ export async function scanRepository(
     }
   }
 
-  // 5. Scan application source files (excluding UI primitives directory and external symlinks)
+  // 6. Scan application source files (excluding UI primitives and AppShells, while keeping `compositeDirs`
+  // scanned as application code so composites get full rule coverage and their UI imports count as usages).
   const ignorePatterns = [...config.exclude];
   if (!uiDirNorm.startsWith("..")) {
     ignorePatterns.push(`${uiDirNorm}/**`);
+  }
+  if (!shellDirNorm.startsWith("..")) {
+    ignorePatterns.push(`${shellDirNorm}/**`);
   }
 
   const rawSourcePaths = await glob(config.include, {
@@ -324,18 +495,37 @@ export async function scanRepository(
     ignore: ignorePatterns,
   });
 
-  const uiDirKey = normalizeFsPath(uiDirAbs);
-  const uiDirPrefix = `${uiDirKey}${path.sep}`;
+  const excludedDirKeys = [normalizeFsPath(uiDirAbs), normalizeFsPath(shellDirAbs)];
   const sourcePaths = rawSourcePaths.filter((absPath) => {
     if (!isWithinDirectory(workspaceRoot, absPath)) {
       return false;
     }
     const resolved = normalizeFsPath(absPath);
-    return resolved !== uiDirKey && !resolved.startsWith(uiDirPrefix);
+    return !excludedDirKeys.some(
+      (dirKey) => resolved === dirKey || resolved.startsWith(`${dirKey}${path.sep}`),
+    );
   });
 
   const files = [];
   const appImporters = new Map<string, Set<string>>();
+  // Trace UI primitives imported by AppShells so shell-only primitives are never falsely marked unused
+  for (const shRes of shellScan.results) {
+    const shFile = shRes.record?.file ?? shRes.relPath;
+    const deps = resolvePrimitiveInternalImports(
+      shRes.rawImports,
+      shRes.rawReExports,
+      shRes.absPath,
+      "",
+      uiImportCtx,
+    );
+    for (const depName of deps) {
+      const set = appImporters.get(depName) ?? new Set<string>();
+      set.add(shFile);
+      appImporters.set(depName, set);
+    }
+  }
+  const shellImporters = new Map<string, Set<string>>();
+  const compositeImporters = new Map<string, Set<string>>();
   const arbitraryMap = new Map<string, { files: Set<string>; locations: SourceLocation[] }>();
   const customClassLocations = new Map<string, SourceLocation[]>();
   const ignoredGodViewFiles = new Set<string>();
@@ -384,15 +574,7 @@ export async function scanRepository(
 
   const inspectUtilityClassTokens = (
     relFile: string,
-    tokens: ReadonlyArray<{
-      value: string;
-      line: number;
-      column: number;
-      endLine: number;
-      endColumn: number;
-      ignoredShadowUi?: boolean;
-      ignoredUndefinedUtility?: boolean;
-    }>,
+    tokens: readonly LocatedMatch[],
     collectShadowCustomClasses: boolean,
   ) => {
     for (const tok of tokens) {
@@ -460,13 +642,34 @@ export async function scanRepository(
     }
   };
 
-  // Include UI primitive files in `@theme` utility usage tracking (`inspect --<token>`) and undefined-utility checks
-  for (const primRes of primitiveResults) {
-    inspectUtilityClassTokens(primRes.relPath, primRes.classTokens, false);
+  for (const compRes of [...primitiveResults, ...shellScan.results]) {
+    inspectUtilityClassTokens(compRes.relPath, compRes.classTokens, false);
   }
 
   for (const absPath of sourcePaths.toSorted()) {
-    const contribution = scanSourceFile(absPath, uiImportCtx);
+    const relPath = path.relative(rootDir, absPath).replace(/\\/g, "/");
+    let contribution: FileScanContribution;
+    const cacheLookup = options?.resolveCachedFile?.(relPath, absPath, primitivesSignature);
+    if (cacheLookup && "hit" in cacheLookup) {
+      contribution = cacheLookup.hit;
+    } else if (cacheLookup && "missSource" in cacheLookup) {
+      contribution = scanSourceFile(absPath, uiImportCtx, {
+        source: cacheLookup.missSource,
+        cacheMeta: cacheLookup.cacheMeta,
+      });
+      options?.recordScannedFile?.(
+        relPath,
+        absPath,
+        contribution,
+        cacheLookup.cacheMeta,
+        cacheLookup.missSource,
+      );
+    } else {
+      const freshSource = readFileSync(absPath, "utf8");
+      contribution = scanSourceFile(absPath, uiImportCtx, { source: freshSource });
+      options?.recordScannedFile?.(relPath, absPath, contribution, undefined, freshSource);
+    }
+
     files.push(contribution.record);
 
     if (contribution.ignoredGodView) {
@@ -486,6 +689,16 @@ export async function scanRepository(
       const set = appImporters.get(primName) ?? new Set<string>();
       set.add(contribution.record.file);
       appImporters.set(primName, set);
+    }
+    for (const shName of contribution.record.shellImports ?? []) {
+      const set = shellImporters.get(shName) ?? new Set<string>();
+      set.add(contribution.record.file);
+      shellImporters.set(shName, set);
+    }
+    for (const compName of contribution.record.compositeImports ?? []) {
+      const set = compositeImporters.get(compName) ?? new Set<string>();
+      set.add(contribution.record.file);
+      compositeImporters.set(compName, set);
     }
 
     for (const arb of contribution.arbitraryValues) {
@@ -507,7 +720,7 @@ export async function scanRepository(
     inspectUtilityClassTokens(contribution.record.file, contribution.classTokens, true);
   }
 
-  // 6. Resolve transitive primitive reachability from application code
+  // 7. Resolve transitive primitive reachability from application code
   const reachablePrimitives = new Set<string>();
   const queue: string[] = [];
   for (const [primName, importers] of appImporters) {
@@ -549,6 +762,22 @@ export async function scanRepository(
       prim.usageCount = directFiles.size + reachableUiCount;
     } else {
       prim.usageCount = 0;
+    }
+  }
+
+  for (const sh of shells) {
+    const directFiles = shellImporters.get(sh.name) ?? new Set<string>();
+    sh.usageCount = directFiles.size;
+    if (directFiles.size > 0) {
+      sh.importers = [...directFiles].toSorted();
+    }
+  }
+
+  for (const comp of composites) {
+    const directFiles = compositeImporters.get(comp.name) ?? new Set<string>();
+    comp.usageCount = directFiles.size;
+    if (directFiles.size > 0) {
+      comp.importers = [...directFiles].toSorted();
     }
   }
 
@@ -655,6 +884,8 @@ export async function scanRepository(
     ...(cssResult.primaryTokenBlock ? { primaryTokenBlock: cssResult.primaryTokenBlock } : {}),
     ...(hasDoc ? { designDoc: config.designDoc } : {}),
     primitives,
+    ...(composites.length > 0 ? { composites } : {}),
+    ...(shells.length > 0 ? { shells } : {}),
     cssTokens: cssResult.tokens,
     docTokens,
     tokenReferences,
@@ -675,6 +906,11 @@ export async function scanRepository(
     ignoredStateSoupFiles,
     expectCssEntry,
     brokenAssets,
+    v2Context: {
+      activeCanon,
+      lockedShells: lockFile?.shells,
+      shellViolations,
+    },
   });
   const contextMarkdown = renderContextMarkdown(inventory, diagnostics, config);
 

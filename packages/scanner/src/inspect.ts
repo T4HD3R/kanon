@@ -44,17 +44,22 @@ export interface InspectNotFoundResult {
 
 export type InspectResult = InspectPrimitiveResult | InspectTokenResult | InspectNotFoundResult;
 
+function getAllInspectableComponents(inventory: Inventory): PrimitiveRecord[] {
+  return [...inventory.primitives, ...(inventory.shells ?? []), ...(inventory.composites ?? [])];
+}
+
 function buildSuggestions(inventory: Inventory, query: string): string[] {
   const needle = query.trim().toLowerCase().replace(/^--/, "");
+  const allComponents = getAllInspectableComponents(inventory);
   if (!needle) {
     return [
-      ...inventory.primitives.slice(0, 5).map((p) => p.name),
+      ...allComponents.slice(0, 5).map((p) => p.name),
       ...inventory.cssTokens.slice(0, 5).map((t) => t.name),
     ];
   }
 
   const scored: Array<{ label: string; score: number }> = [];
-  for (const prim of inventory.primitives) {
+  for (const prim of allComponents) {
     const lowerName = prim.name.toLowerCase();
     if (lowerName.includes(needle) || needle.includes(lowerName)) {
       scored.push({ label: prim.name, score: lowerName.startsWith(needle) ? 3 : 2 });
@@ -84,7 +89,12 @@ function buildPrimitiveResult(
   config?: Pick<KanonConfig, "uiDir" | "uiImportAliases">,
 ): InspectPrimitiveResult {
   const fromFiles = inventory.files
-    .filter((f) => f.uiImports.includes(primitive.name))
+    .filter(
+      (f) =>
+        f.uiImports.includes(primitive.name) ||
+        Boolean(f.shellImports?.includes(primitive.name)) ||
+        Boolean(f.compositeImports?.includes(primitive.name)),
+    )
     .map((f) => f.file);
   const usedInFiles = [...new Set([...fromFiles, ...(primitive.importers ?? [])])].toSorted();
 
@@ -139,7 +149,7 @@ function buildTokenResult(
 }
 
 /**
- * Inspects a single UI primitive (by file stem or exported component symbol)
+ * Inspects a single UI primitive, Surface AppShell, Composite component (by file stem or exported symbol)
  * or CSS custom property token (with or without leading `--`) on demand.
  */
 export function inspectTarget(
@@ -151,7 +161,6 @@ export function inspectTarget(
   const query = rawQuery.trim();
   const lower = query.toLowerCase();
 
-  // Explicit `--token` lookup
   if (query.startsWith("--")) {
     const token =
       inventory.cssTokens.find((t) => t.name === query) ??
@@ -166,23 +175,22 @@ export function inspectTarget(
     };
   }
 
-  // Primitive match by exact name (case-insensitive)
+  const allComponents = getAllInspectableComponents(inventory);
+
   const byName =
-    inventory.primitives.find((p) => p.name === query) ??
-    inventory.primitives.find((p) => p.name.toLowerCase() === lower);
+    allComponents.find((p) => p.name === query) ??
+    allComponents.find((p) => p.name.toLowerCase() === lower);
   if (byName) {
     return buildPrimitiveResult(inventory, diagnostics, query, byName, config);
   }
 
-  // Primitive match by exported symbol (e.g. `CardHeader` -> `card`)
   const byExport =
-    inventory.primitives.find((p) => p.exports.includes(query)) ??
-    inventory.primitives.find((p) => p.exports.some((e) => e.toLowerCase() === lower));
+    allComponents.find((p) => p.exports.includes(query)) ??
+    allComponents.find((p) => p.exports.some((e) => e.toLowerCase() === lower));
   if (byExport) {
     return buildPrimitiveResult(inventory, diagnostics, query, byExport, config);
   }
 
-  // Fallback: token match without leading `--` (e.g. `primary` -> `--primary`)
   const tokenPrefixed = `--${query}`;
   const tokenByBareName =
     inventory.cssTokens.find((t) => t.name === tokenPrefixed) ??

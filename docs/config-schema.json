@@ -1,0 +1,341 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "version": {
+      "default": 1,
+      "type": "number",
+      "const": 1
+    },
+    "targetRuntime": {
+      "default": "dom-tailwind-v4",
+      "type": "string",
+      "enum": ["dom-tailwind-v4", "rn-nativewind"]
+    },
+    "surface": {
+      "default": "workspace",
+      "type": "string",
+      "enum": [
+        "marketing",
+        "workspace",
+        "admin",
+        "mobile",
+        "desktop-app",
+        "mobile-app",
+        "dense-workspace",
+        "editorial-web"
+      ]
+    },
+    "canon": {
+      "type": "string",
+      "minLength": 1
+    },
+    "root": {
+      "default": ".",
+      "type": "string",
+      "minLength": 1
+    },
+    "uiDir": {
+      "default": "src/components/ui",
+      "type": "string",
+      "minLength": 1
+    },
+    "compositeDirs": {
+      "default": ["src/components/shared"],
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "shellDir": {
+      "default": "src/components/kanon",
+      "type": "string",
+      "minLength": 1
+    },
+    "routeDirs": {
+      "default": ["src/app", "src/pages", "src/routes"],
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "uiImportAliases": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "cssEntry": {
+      "default": "src/styles/global.css",
+      "type": "string",
+      "minLength": 1
+    },
+    "cssEntries": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "designDoc": {
+      "default": "DESIGN.md",
+      "type": "string",
+      "minLength": 1
+    },
+    "include": {
+      "default": ["src/**/*.{ts,tsx,js,jsx,astro}"],
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "exclude": {
+      "default": [
+        "**/*.test.*",
+        "**/*.spec.*",
+        "**/*.stories.*",
+        "**/dist/**",
+        "**/node_modules/**",
+        "src/components/charts/**"
+      ],
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "rules": {
+      "default": {
+        "tokenDrift": "error",
+        "undefinedToken": "error",
+        "undefinedUtility": "error",
+        "missingCssEntry": "error",
+        "brokenAsset": "error",
+        "shadowUi": "warn",
+        "unusedPrimitives": "warn",
+        "repeatedArbitraryValues": "warn",
+        "invalidIgnore": "warn",
+        "arbitraryValueMinCount": 5,
+        "godView": "advisory",
+        "godViewMaxLines": 400,
+        "stateSoup": "advisory",
+        "maxUseStatePerComponent": 5,
+        "primitiveApiMismatch": "error",
+        "shellTamper": "error",
+        "surfaceTopologyMismatch": "warn",
+        "nestedCardEntropy": "warn",
+        "slopCliche": "warn",
+        "typographicEntropy": "warn",
+        "missingTabularNums": "warn",
+        "darkModeAsymmetry": "warn",
+        "darkShadowElevation": "warn",
+        "facadeControl": "warn",
+        "opticalRadiusMismatch": "advisory"
+      },
+      "type": "object",
+      "properties": {
+        "tokenDrift": {
+          "default": "error",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "undefinedToken": {
+          "default": "error",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "undefinedUtility": {
+          "default": "error",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "missingCssEntry": {
+          "default": "error",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "brokenAsset": {
+          "default": "error",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "shadowUi": {
+          "default": "warn",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "unusedPrimitives": {
+          "default": "warn",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "repeatedArbitraryValues": {
+          "default": "warn",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "invalidIgnore": {
+          "default": "warn",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "arbitraryValueMinCount": {
+          "default": 5,
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 9007199254740991
+        },
+        "godView": {
+          "default": "advisory",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "godViewMaxLines": {
+          "default": 400,
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
+        },
+        "stateSoup": {
+          "default": "advisory",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "maxUseStatePerComponent": {
+          "default": 5,
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 9007199254740991
+        },
+        "primitiveApiMismatch": {
+          "default": "error",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "shellTamper": {
+          "default": "error",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "surfaceTopologyMismatch": {
+          "default": "warn",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "nestedCardEntropy": {
+          "default": "warn",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "slopCliche": {
+          "default": "warn",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "typographicEntropy": {
+          "default": "warn",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "missingTabularNums": {
+          "default": "warn",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "darkModeAsymmetry": {
+          "default": "warn",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "darkShadowElevation": {
+          "default": "warn",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "facadeControl": {
+          "default": "warn",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        },
+        "opticalRadiusMismatch": {
+          "default": "advisory",
+          "type": "string",
+          "enum": ["off", "advisory", "warn", "error"]
+        }
+      },
+      "required": [
+        "tokenDrift",
+        "undefinedToken",
+        "undefinedUtility",
+        "missingCssEntry",
+        "brokenAsset",
+        "shadowUi",
+        "unusedPrimitives",
+        "repeatedArbitraryValues",
+        "invalidIgnore",
+        "arbitraryValueMinCount",
+        "godView",
+        "godViewMaxLines",
+        "stateSoup",
+        "maxUseStatePerComponent",
+        "primitiveApiMismatch",
+        "shellTamper",
+        "surfaceTopologyMismatch",
+        "nestedCardEntropy",
+        "slopCliche",
+        "typographicEntropy",
+        "missingTabularNums",
+        "darkModeAsymmetry",
+        "darkShadowElevation",
+        "facadeControl",
+        "opticalRadiusMismatch"
+      ],
+      "additionalProperties": false
+    },
+    "knownExternalTokens": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "failOn": {
+      "default": ["error"],
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["error", "regression"]
+      }
+    }
+  },
+  "required": [
+    "version",
+    "targetRuntime",
+    "surface",
+    "root",
+    "uiDir",
+    "compositeDirs",
+    "shellDir",
+    "routeDirs",
+    "uiImportAliases",
+    "cssEntry",
+    "cssEntries",
+    "designDoc",
+    "include",
+    "exclude",
+    "rules",
+    "knownExternalTokens",
+    "failOn"
+  ],
+  "additionalProperties": false,
+  "$id": "https://github.com/T4HD3R/kanon/blob/main/docs/config-schema.json",
+  "title": "Kanon Repository Configuration (.kanon/config.json)",
+  "description": "Configuration schema for Kanon Design Compiler and UI Engineering Harness."
+}

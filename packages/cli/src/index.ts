@@ -35,6 +35,7 @@ import {
 } from "@kanon-ui/scanner";
 import { Command, CommanderError } from "commander";
 import pc from "picocolors";
+import { registerV2Commands } from "./v2-commands.js";
 
 let cachedCliVersion: string | undefined;
 
@@ -912,6 +913,14 @@ export function createProgram(): Command {
       },
     );
 
+  registerV2Commands(program, {
+    version,
+    assertValidCwd,
+    loadConfig,
+    loadBaseline,
+    writeCacheFiles,
+  });
+
   const origParseAsync = program.parseAsync.bind(program);
   program.parseAsync = (
     argv?: readonly string[],
@@ -925,6 +934,16 @@ export function createProgram(): Command {
   return program;
 }
 
+function applyExitOverrideRecursively(cmd: Command, structured: boolean): void {
+  cmd.exitOverride();
+  if (structured) {
+    cmd.configureOutput({ writeErr: () => {} });
+  }
+  for (const child of cmd.commands) {
+    applyExitOverrideRecursively(child, structured);
+  }
+}
+
 /**
  * Top-level CLI runner enforcing the 3-way exit-code contract:
  * - 0: pass
@@ -934,16 +953,7 @@ export function createProgram(): Command {
 export async function runCli(argv: readonly string[] = process.argv): Promise<void> {
   const structured = argvRequestsStructuredOutput(argv);
   const program = createProgram();
-  program.exitOverride();
-  for (const cmd of program.commands) {
-    cmd.exitOverride();
-    if (structured) {
-      cmd.configureOutput({ writeErr: () => {} });
-    }
-  }
-  if (structured) {
-    program.configureOutput({ writeErr: () => {} });
-  }
+  applyExitOverrideRecursively(program, structured);
 
   try {
     await program.parseAsync(argv);

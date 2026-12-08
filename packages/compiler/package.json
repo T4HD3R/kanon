@@ -1,0 +1,22 @@
+{
+  "name": "@kanon-ui/compiler",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@kanon-ui/core": "workspace:*",
+    "lightningcss": "^1.33.0",
+    "oxc-parser": "^0.160.0"
+  }
+}

@@ -1,48 +1,46 @@
 # Kanon Roadmap
 
-> Keep AI coding agents faithful to your existing design system.
+> Deterministic Design Compiler, Surface Physics Engine, Anti-Slop AST Gate, and Zero-Friction Agent Harness.
 
-**Kanon** is distributed as the standalone **`kanon-ui`** CLI package (exposing both `kanon` and `kanon-ui` binaries) backed by modular **`@kanon-ui/*`** workspace packages (`@kanon-ui/core`, `@kanon-ui/scanner`, `@kanon-ui/verifier`, and the future separate `@kanon-ui/asset` plugin). Target repository contracts remain under `.kanon/` with `kanon/*` rule IDs.
+**Kanon** is distributed as the standalone **`kanon-ui`** MIT CLI & `stdio` MCP package (exposing both `kanon` and `kanon-ui` binaries) backed by modular **`@kanon-ui/*`** workspace packages:
 
-## Positioning & Complementary Boundary
-
-Kanon complements single-file Tailwind class linters (`oxlint` + `@shadcn/lint`) instead of duplicating them:
-
-- **`oxlint` + `@shadcn/lint`**: Single-file class rules (`no-restyle`, `no-raw-colors`, `no-arbitrary-values`, `no-inline-styles`, `no-unknown-classes`).
-- **Kanon (`kanon-ui`)**: Repository-level design-system governance and zero-baseline UI verification—cross-layer `:root` / `.dark` / `@theme` / `DESIGN.md` token integrity, monorepo primitive + composite component inventory, structural Shadow UI & facade-control detection, watermark baseline freezing, deterministic agent lifecycle hooks, and multi-state DOM geometry / Contact Sheet verification.
+- **`@kanon-ui/core`**: Zod v4 contracts & JSON Schema Draft 2020-12 generators for `.kanon/config.json`, `.kanon/canon.json`, `.kanon/lock.json`, `CheckReport`, and `AutopsyReport`.
+- **`@kanon-ui/compiler`**: Perceptual OKLCH color-curve compiler + 18-step WCAG 2.x luminance contrast solver, 4 MIT Flagship Canons (`linear-precision`, `macos-vibrancy`, `ios-tactile`, `swiss-editorial`), zero-dependency RSC-safe TSX Surface AppShells + formatting-invariant `oxc-parser` AST structural lock hash, `<350-token` `blueprint.md` generator, and offline local Canon manifest resolver.
+- **`@kanon-ui/scanner`**: 22 deterministic rules (11 engineering integrity rules + 11 Surface Topology & Anti-Slop aesthetic physics rules), `<80ms` file-hash incremental AST cache, and zero-config `kanon autopsy` 0–100 Design Fidelity scorecard (`--json`, `--markdown`, XSS-safe `--svg`).
+- **`@kanon-ui/mcp`**: Zero-SDK newline-delimited JSON-RPC 2.0 `stdio` MCP Server (`kanon_architect`, `kanon_inspect`, `kanon_check`, `kanon_autopsy`, `kanon_verify`).
+- **`@kanon-ui/verifier`**: Optional headless Chromium (`playwright-core` + `sharp`) runtime verifier running 5 zero-baseline DOM geometry, hit-target, occlusion, WCAG contrast, and workspace density oracles + labeled WebP Contact Sheets.
 
 ## Milestones
 
-Each milestone is independently shippable and production-usable on its own.
+### M1 — `@kanon-ui/core` v2 Contracts & Backward Compatibility (Completed)
 
-### M1 (`v0.1.1`) — Namespace Cutover, Engine Precision & Monorepo Hardening
+- Modular Zod v4 schemas for multi-surface `SurfaceArchetype` (`desktop-app`, `dense-workspace`, `mobile-app`, `editorial-web`) and reserved `TargetRuntime` IR (`dom-tailwind-v4` | `rn-nativewind`).
+- Full backward compatibility with v0.1 `.kanon/config.json`, `.kanon/baseline.json`, `CheckReport` (`schemaVersion: 1`), and SARIF 2.1.0.
 
-- **Distribution & compatibility**: Publish under `kanon-ui` / `@kanon-ui/*` with dual `kanon` + `kanon-ui` binaries; align published CLI runtime to `node: "^20.19.0 || >=22.12.0"` (`commander@^14.0.3`); expand CI across Linux, macOS, and Windows with Node 20.19 / 22.12 / 24 runtime smoke checks.
-- **Monorepo zero-config discovery**: Detect Git/workspace roots (`pnpm-workspace.yaml`, `workspaces`, `.git`) so `apps/web` safely resolves `../../packages/ui` CSS & primitives, `pnpm` `catalog:` versions, package-based `tsconfig` `extends`, workspace UI package `exports`, and Git-root-normalized SARIF URIs without `../` traversal.
-- **Zero false-green guarantees**: Emit provable `kanon/missing-css-entry` errors when an explicitly configured CSS entry is missing on disk; validate `.kanon/assets.json` (`kanon/broken-asset`) when present; enforce workspace boundary checks on `--html [path]`.
-- **AST, CSS v4 & Markdown accuracy**: UTF-8 byte-offset line mapping for `oxc-parser` (accurate CJK/emoji TSX lines), string-aware comment stripping, pure `@theme` value extraction (`inline`/`static`/`default`/`reference`), `@media (prefers-color-scheme: dark)` & `[data-theme="dark"]` separation, package CSS `@import` resolution, `uiDir` undefined-token checks, type-only import filtering, per-component `state-soup`, and code-fence-aware `DESIGN.md` light + dark drift syncing.
+### M2 — `@kanon-ui/compiler` Perceptual OKLCH Math, Flagship Canons & Locked AppShells (Completed)
 
-### M2 (`v0.2.0`) — High-Signal VibeCoding Guardrails & Composite Inventory
+- Exact Oklab/OKLCH <-> Linear sRGB conversion, 14-step gamut chroma clamp, and 16-step binary-search WCAG contrast solver across arbitrary brand hues.
+- Four built-in MIT Flagship Canons (`linear-precision`, `macos-vibrancy`, `ios-tactile`, `swiss-editorial`) + Brownfield design-system preservation guard (`isBrownfieldDesignSystem`).
+- Zero-runtime-dependency TSX Surface AppShell emission (`DesktopWindowShell`, `DenseWorkspaceShell`, `MobileTabSheetShell`, `SwissEditorialShell`) protected by `.kanon/lock.json` AST structural hash + `kanon unlock` escape hatch.
+- Offline `.kanon/canon.json` lock and local JSON manifest resolution inside workspace boundaries.
 
-- **`kanon/dark-mode-asymmetry` (`warn`)**: Flag semantic color/surface tokens declared in `:root` that lack `.dark` / `prefers-color-scheme: dark` / `light-dark()` counterparts.
-- **`kanon/shadow-ui` v2 (`warn`)**: Remove the `usageCount === 0` blind spot on custom CSS classes; exempt Radix `asChild`, Base UI `render={<.../>}`, and hidden/sr-only inputs; add JSX structural shadow detection (e.g., hand-rolled `fixed inset-0 z-50` overlays bypassing `<Dialog>`/`<Sheet>`); auto-index shared composite components (`compositeDirs`) into `.kanon/.cache/context.md` and `kanon inspect`.
-- **`kanon/primitive-api-mismatch` (`error`)**: Catch Radix vs Base UI dialect mix-ups (`asChild` on Base UI / `render` on Radix) and hallucinated static `cva`/`tv` variant literals.
-- **`kanon/facade-control` (`warn`)**: Catch no-op interactive controls (`onClick={() => {}}`, `console.log`-only handlers, `href="#"` action links, unhooked buttons).
-- **Active `SurfaceProfile` presets**: Wire `.kanon/config.json#surface` (`workspace | admin | marketing | mobile`) to profile-appropriate thresholds.
+### M3 — `@kanon-ui/scanner` v2 Anti-Slop AST Rules, `<80ms` Incremental Cache & `kanon autopsy` (Completed)
 
-### M3 (`v0.3.0`) — `<80ms` Incremental Graph & Deterministic Agent Hooks
+- 11 new Surface Topology & Anti-Slop rules: `kanon/shell-tamper`, `kanon/surface-topology-mismatch`, `kanon/primitive-api-mismatch`, `kanon/nested-card-entropy`, `kanon/slop-cliche`, `kanon/typographic-entropy`, `kanon/missing-tabular-nums`, `kanon/optical-radius-mismatch`, `kanon/dark-mode-asymmetry`, `kanon/dark-shadow-elevation`, and `kanon/facade-control`.
+- Hardened `kanon/shadow-ui` v2 (dead shadow CSS class detection, raw fixed modal overlay detection, Radix `asChild` & Base UI `render={<.../>}` exemptions).
+- `<80ms` `(mtimeMs, size, sha256)` delta file-scan cache (`scanRepositoryIncremental`) and zero-config 5-pillar exponential `kanon autopsy` scorecard + SVG generator.
 
-- **File-hash cached incremental scanner**: Reuse `.kanon/.cache/inventory.json` file metadata so `check --changed` and hook checks re-parse only edited files in `<80ms` even on 5,000-file monorepos, with accurate changed-file SARIF anchoring.
-- **`kanon hook` & `kanon init --hooks`**: Zero-token-tax `PostToolUse` / `Stop` hooks for Claude Code and Cursor (`exit 0` silent when clean; `exit 2` with compact `<300`-token `stderr` fix directive on new regressions).
+### M4 — Zero-Dependency `stdio` MCP Server & 1-Command `kanon equip` Harness (Completed)
 
-### M4 (`v0.4.0`) — Zero-Baseline Multi-State UI Verifier (`@kanon-ui/verifier`)
+- Zero-SDK `node:readline` JSON-RPC 2.0 `stdio` MCP Server bundled into `kanon-ui` with zero new runtime dependencies.
+- `kanon equip` / `kanon unequip`, `kanon architect`, `kanon canon`, `kanon unlock`, `kanon autopsy`, `kanon hook` (0-byte silent pass, `<250-token` `stderr` fix block + exit `2` on regression), `kanon mcp`, and `kanon verify`.
 
-- **Isolated optional package**: Keep core `kanon-ui` zero-browser; load `@kanon-ui/verifier` (`playwright-core` + `sharp`) on demand via `kanon spec` and `kanon verify`.
-- **Zero-baseline runtime oracles (`<50ms`/state)**: Single Chromium context across `(light, dark) × (390×844 mobile, 1440×900 desktop) × (empty, loading, error, ready, overflow)` checking horizontal/container overflow (`scrollWidth > clientWidth`), `elementFromPoint` hit-target occlusion, `<24×24px` targets, computed dark-mode response + WCAG 2.x contrast ratios, and Playwright `ariaSnapshot` structure.
-- **Single-image Contact Sheet**: Stitch labeled state frames with `sharp` into `.kanon/.cache/verify/<view>-sheet.webp` for 1-glance PR review and low-token VLM verification.
+### M5 — `@kanon-ui/verifier` Live DOM Geometry Oracles & WebP Contact Sheets (Completed)
 
-### M5 (`v1.0.0`) — Battlefield Corpus, GitHub Action & Ecosystem Distribution
+- Multi-theme (`light`, `dark`) × multi-viewport (`1440×900`, `1024×720`, `390×844`, `360×800`) DOM geometry, hit-target, z-index occlusion, alpha-composited WCAG contrast, and `<18%` empty-Hero workspace density verification + `sharp` WebP Contact Sheet compositing.
 
-- **Public Battlefield Corpus CI (`BENCHMARKS.md`)**: Continuous read-only benchmarks across 10 real-world OSS React + Tailwind + shadcn/Base UI repositories (`shadcn-ui/ui`, `cosscom/ui`, `openstatusHQ/openstatus`, `calcom/cal.com`, `makeplane/plane`, `langfuse/langfuse`, `satnaing/shadcn-admin`, `vercel/ai-chatbot`, `midday-ai/midday`, `documenso/documenso`), 1 non-Tailwind negative control (`twentyhq/twenty`), and a 50-case mutated AI-slop suite.
-- **Acceptance targets**: `0` crashes, `0%` effective false positives on `error` rules, `<5%` effective false positives on `warn` rules, `>=90%` recall on mutated slop, `<200ms` (500 files) / `<1.5s` (5,000 files) full scans, `<80ms` hook checks, `<3.5s` 8-state verification.
-- **Turnkey distribution**: Root composite GitHub Action (`action.yml`) with caching, SARIF upload, and PR Contact Sheet summaries, plus `npx skills add T4HD3R/kanon` compatibility.
+### Next Horizon (`v2.1+`) — React Native / NativeWind Emitter, `kanon extract` & Registry Cloud
+
+- **`rn-nativewind` Emitter**: Compile `CanonManifest` & `MobileTabSheetShell` to Expo / React Native + NativeWind v4 primitives.
+- **`kanon extract <url>`**: Reverse-compile live production interfaces into signed `.kanon/canon.json` manifests.
+- **Extended Canon Packs**: Additional community and vertical-domain Canons once core zero-FP benchmarks and real-world Agent before/after proofs are established.

@@ -2,8 +2,8 @@
 /**
  * Packs the standalone `kanon` CLI package into a tarball, inspects its manifest
  * and bundle for leaked workspace/private dependencies, installs it into a clean
- * temporary directory, and exercises `init`, `inspect`, `check --changed --json`,
- * and `check --sarif` end-to-end.
+ * temporary directory, and exercises `init`, `inspect`, `architect`, `autopsy`,
+ * `check --changed --json`, and `check --sarif` end-to-end.
  */
 import { execFileSync } from "node:child_process";
 import {
@@ -91,13 +91,19 @@ try {
     distSource.includes("'@kanon/scanner'") ||
     distSource.includes('"@kanon-ui/core"') ||
     distSource.includes("'@kanon-ui/core'") ||
+    distSource.includes('"@kanon-ui/compiler"') ||
+    distSource.includes("'@kanon-ui/compiler'") ||
     distSource.includes('"@kanon-ui/scanner"') ||
-    distSource.includes("'@kanon-ui/scanner'")
+    distSource.includes("'@kanon-ui/scanner'") ||
+    distSource.includes('"@kanon-ui/verifier"') ||
+    distSource.includes("'@kanon-ui/verifier'") ||
+    distSource.includes('"@kanon-ui/mcp"') ||
+    distSource.includes("'@kanon-ui/mcp'")
   ) {
     throw new Error("Bundled dist still imports internal @kanon-ui/* workspace packages");
   }
 
-  // 3. Install packed tarball into an isolated consumer directory (uses npm cache / registry)
+  // 3. Install packed tarball into an isolated consumer directory
   const installDir = path.join(workDir, "consumer");
   mkdirSync(installDir, { recursive: true });
   writeFileSync(
@@ -119,7 +125,7 @@ try {
     }
   }
 
-  // 4. Create a realistic Git fixture repo and exercise the full CLI workflow
+  // 4. Create a realistic Git fixture repo and exercise the full v1+v2 CLI workflow
   const fixtureDir = path.join(workDir, "fixture-app");
   mkdirSync(path.join(fixtureDir, "src", "styles"), { recursive: true });
   mkdirSync(path.join(fixtureDir, "src", "components", "ui"), { recursive: true });
@@ -175,6 +181,16 @@ try {
     throw new Error(`Unexpected inspect payload: ${inspectOut}`);
   }
 
+  const autopsyOut = run(
+    process.execPath,
+    [installedCli, "autopsy", "--cwd", fixtureDir, "--json"],
+    workDir,
+  );
+  const autopsyPayload = JSON.parse(autopsyOut);
+  if (typeof autopsyPayload.fidelityScore !== "number") {
+    throw new Error(`Unexpected autopsy payload: ${autopsyOut}`);
+  }
+
   // Modify a file cleanly and run --changed --json + --sarif
   writeFileSync(
     path.join(fixtureDir, "src", "NewPage.tsx"),
@@ -204,7 +220,7 @@ try {
   }
 
   console.log(
-    `✓ Pack smoke test passed (${tarballs[0]}): init=${initMs}ms, check --changed=${checkMs}ms, SARIF=2.1.0`,
+    `✓ Pack smoke test passed (${tarballs[0]}): init=${initMs}ms, check --changed=${checkMs}ms, autopsy=${autopsyPayload.grade}, SARIF=2.1.0`,
   );
 } finally {
   rmSync(workDir, { recursive: true, force: true });

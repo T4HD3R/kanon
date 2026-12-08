@@ -84,6 +84,27 @@ const RULE_DESCRIPTIONS: Record<string, string> = {
   "kanon/god-view": "UI component or view file exceeds the recommended line budget.",
   "kanon/state-soup":
     "Component declares many independent useState hooks without explicit state modeling.",
+  "kanon/shell-tamper":
+    "Locked Surface AppShell physics or required slots were modified without human unlock.",
+  "kanon/surface-topology-mismatch":
+    "Web marketing hero, footer, document-scroll root, or wide table violates target Surface physics.",
+  "kanon/primitive-api-mismatch":
+    "Component callsite passes incompatible Radix/Base UI composition prop or unknown variant literal.",
+  "kanon/nested-card-entropy":
+    "Bordered padded card nested inside an outer bordered card creates Box-in-Box visual clutter.",
+  "kanon/slop-cliche":
+    "Unprompted AI purple-indigo gradient, decorative blur orb, or Emoji chrome icon detected.",
+  "kanon/typographic-entropy": "Single React component mixes more than 4 distinct font-size steps.",
+  "kanon/missing-tabular-nums":
+    "Numeric telemetry, table cell, or KPI counter lacks tabular-nums alignment.",
+  "kanon/optical-radius-mismatch":
+    "Nested child container border-radius is >= outer padded container border-radius.",
+  "kanon/dark-mode-asymmetry":
+    "Light surface or color token lacks a dark-mode counterpart in .dark or light-dark().",
+  "kanon/dark-shadow-elevation":
+    "Heavy drop-shadow used on non-floating panel without dark:shadow-none.",
+  "kanon/facade-control":
+    "Interactive control is wired to a no-op/console-only handler, placeholder href, or unwired action.",
 };
 
 function buildRegion(loc: {

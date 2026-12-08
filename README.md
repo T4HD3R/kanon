@@ -6,134 +6,124 @@
   </picture>
 </p>
 
-> Keep AI coding agents faithful to your existing design system.
+> Deterministic Design Compiler, Surface Physics Engine, Anti-Slop AST Gate, and Zero-Friction Agent Harness.
 
-Most AI UI skills only help you generate a one-off landing page. The moment an AI agent enters a real, long-lived codebase—with existing primitives, semantic tokens, and design docs—it drifts into **engineering-grade AI slop**:
+When you prompt an AI coding agent—whether a frontier reasoning model or a fast small model—to build a **desktop app**, **mobile app**, or **high-density workspace**, it almost always falls back to two failure modes:
 
-- **Doc-to-code drift**: `DESIGN.md` says one token, `global.css` ships another.
-- **Undefined tokens**: Components reference `var(--accent-text)` or `bg-(--ghost-surface)` that do not exist.
-- **Shadow component systems**: 25 shadcn/Base UI primitives installed, yet the agent bypasses them with hand-rolled CSS classes (`.cf-panel`, `.cf-table`) and raw `<button>`/`<table>` markup.
-- **Repeated arbitrary values**: `text-[11px]` copy-pasted 70 times instead of a semantic `@theme` token.
+1. **Web SaaS Landing-Page Collapse**: `min-h-screen` document scroll, giant `py-24` centered Hero banners, 3-card feature grids, and 4-column marketing footers inside what was supposed to be an Electron/Tauri desktop workbench or a touch-first mobile app.
+2. **Engineering & Aesthetic AI Slop**: Unprompted purple-indigo gradients, decorative `blur-3xl` orbs, Emoji-as-chrome-icons, `<Card>` nested inside `<Card>` (Box-in-Box clutter), 7 mixed font sizes in one component, jittering non-`tabular-nums` telemetry, hallucinated `--token` names, and no-op `onClick={() => {}}` facade buttons.
 
-**Kanon** is a fast, repo-aware design-system guardrail for `React + TypeScript + Tailwind CSS v4 + shadcn/ui` (Radix UI, Base UI, and third-party registries). It auto-discovers `components.json` and `tsconfig.json` path aliases, follows multi-file CSS `@import` graphs in milliseconds via Rust-backed parsers (`oxc-parser`, `lightningcss`, `fdir`), and supports **watermark baseline freezing** so legacy repositories block new regressions immediately without stalling on historical debt.
+**Kanon 2.0 (`kanon-ui`)** cures both at the root. Instead of begging LLMs with 4,000-word taste prompts, Kanon **compiles** perceptual OKLCH token physics, emits **AST-locked Surface AppShells**, equips Claude Code & Cursor in **one command** with a zero-dependency `stdio` MCP server and `<80ms` silent self-healing hooks, and scores any repository's Design Fidelity in milliseconds via `npx kanon-ui autopsy`.
 
-## How Kanon Fits With `@shadcn/lint`
-
-Kanon complements—rather than duplicates—single-file Tailwind linters such as `oxlint` + `@shadcn/lint`:
-
-- **`@shadcn/lint` + `oxlint`**: Single-file class rules (`no-arbitrary-values`, `no-restyle`, one-off hardcoded colors like `bg-[#3b82f6]` or `text-white`).
-- **Kanon**: Repository-wide component inventory, multi-file CSS token source-of-truth & undefined-token/utility checks (e.g. `text-caption`, `bg-chart-6`, `bg-(--missing)`), shadow-UI detection, watermark baseline freezing, `DESIGN.md` sync, and derived agent context.
-
-## Severity Philosophy (Provable Errors Only)
-
-| Tier           | Fails CI? | Default Rules                                                                                                            | Rationale                                                                                  |
-| :------------- | :-------: | :----------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------- |
-| **`error`**    |    Yes    | `kanon/token-drift`, `kanon/undefined-token`, `kanon/undefined-utility`, `kanon/missing-css-entry`, `kanon/broken-asset` | 100% objective, provable mismatches                                                        |
-| **`warn`**     |    No     | `kanon/shadow-ui`, `kanon/unused-primitive`, `kanon/repeated-arbitrary-value`, `kanon/invalid-ignore`                    | High-signal governance smells that may have intentional exceptions                         |
-| **`advisory`** |    No     | `kanon/god-view`, `kanon/state-soup`                                                                                     | Heuristic guidance for AI agents (`.kanon/.cache/context.md`) and reports; never blocks CI |
-
-## CLI Usage (`npx kanon-ui`)
+## Quickstart: 1-Command Agent Harness & Viral Autopsy
 
 ```bash
-# Detect components.json / tsconfig paths, run initial health check, and scaffold .kanon/
-# Add --agents to inject Kanon's 6-line guardrail block into AGENTS.md
-npx kanon-ui init --yes --agents
+# 1. Score any existing React + Tailwind repo in <150ms (zero config, zero disk writes)
+npx kanon-ui autopsy
+npx kanon-ui autopsy --svg .kanon/.cache/autopsy.svg
 
-# Fast Git-incremental check (staged, unstaged, untracked, or against a base ref)
-npx kanon-ui check --changed
-npx kanon-ui check --changed origin/main
+# 2. Equip your repo for Claude Code & Cursor in one command:
+#    Auto-infers surface, compiles OKLCH tokens + locked AppShell, warms cache,
+#    and wires stdio MCP + <80ms PostToolUse/afterFileEdit hooks + SKILL.md + AGENTS.md
+npx kanon-ui equip --surface desktop-app --canon macos-vibrancy
 
-# Inspect a single UI primitive (by name or export) or CSS token on demand
-npx kanon-ui inspect button
-npx kanon-ui inspect CardHeader
-npx kanon-ui inspect --primary
-
-# Sync DESIGN.md token tables from CSS source of truth and refresh .kanon/.cache/
-npx kanon-ui sync
-npx kanon-ui sync --init-block
-
-# Full repository health check (supports --json, --sarif, --html, --update-baseline)
-npx kanon-ui check --cwd apps/web
-npx kanon-ui check --cwd apps/web --update-baseline
-npx kanon-ui check --cwd apps/web --json
-npx kanon-ui check --cwd apps/web --sarif
-npx kanon-ui check --cwd apps/web --html
-
-# Emit derived inventory.json and semantic-grouped agent context (.kanon/.cache/context.md)
-npx kanon-ui scan --cwd apps/web --write
+# 3. Compile or switch Surface Physics & Design Canons explicitly
+npx kanon-ui architect --surface dense-workspace --canon linear-precision --intent "SQL Workbench"
+npx kanon-ui canon list
+npx kanon-ui canon use swiss-editorial
 ```
 
-Once installed as a devDependency (`pnpm add -D kanon-ui`), both `kanon` and `kanon-ui` binaries are available locally (e.g. `pnpm kanon check`).
+## Four Physical Application Surfaces & Locked AppShells
 
-See [docs/exit-codes.md](docs/exit-codes.md) for the 3-way CLI exit-code contract (`0` / `1` / `2`), `--fail-on-regression`, and the JSON Schema at [docs/report-schema.json](docs/report-schema.json).
+Kanon emits zero-runtime-dependency, RSC-safe `.tsx` compound AppShells directly into `src/components/kanon/` (shadcn-style ownership) and seals their viewport physics (`h-dvh`, `overflow-hidden`, `[-webkit-app-region:drag]`, `env(safe-area-inset-*)`, 44px touch targets) in `.kanon/lock.json` via a formatting-invariant `oxc-parser` AST structural hash (`kanon/shell-tamper`):
 
-### Inline Suppressions (Reason Required)
+| Surface Archetype     | Emitted Compound AppShell                                                                            | Enforced Viewport & Spatial Physics                                                                | Default MIT Canon  |
+| :-------------------- | :--------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------- | :----------------- |
+| **`desktop-app`**     | `DesktopWindowShell` (`Titlebar`, `Rail`, `Sidebar`, `Canvas`, `Inspector`, `StatusBar`)             | `h-dvh w-screen overflow-hidden select-none`, macOS traffic-light drag inset, pane-isolated scroll | `macos-vibrancy`   |
+| **`dense-workspace`** | `DenseWorkspaceShell` (`Sidebar`, `Stage`, `CommandHeader`, `SplitView`, `MasterPane`, `DetailPane`) | `h-dvh overflow-hidden`, 13px compact chrome, `1px` luminance hairlines, master-detail split       | `linear-precision` |
+| **`mobile-app`**      | `MobileTabSheetShell` (`SafeHeader`, `Viewport`, `BottomSheet`, `ThumbTabBar`, `TabItem`)            | `h-dvh overscroll-none`, `safe-area-inset-*`, `>= 44x44px` thumb-zone hit targets, wide-table ban  | `ios-tactile`      |
+| **`editorial-web`**   | `SwissEditorialShell` (`Masthead`, `GridStage`, `IndexRail`, `PrimaryColumn`, `Colophon`)            | 12-column asymmetric Swiss grid, crisp structural rules, high-contrast typographic hierarchy       | `swiss-editorial`  |
 
-When an exception is intentional, suppress a single site with a mandatory `-- <reason>`:
+Need to intentionally customize a locked AppShell's root physics as a human? Run `npx kanon-ui unlock` (and `npx kanon-ui unlock --relock` to re-seal your custom structure).
+
+## 22 Deterministic Rules Across 3 Severity Tiers
+
+Kanon complements single-file class linters (`oxlint` + `@shadcn/lint`) with repository-wide cross-file token, primitive, topology, and anti-slop AST rules:
+
+| Tier           |             Fails CI?              | Rules                                                                                                                                                                                                                                                                                                                                     |
+| :------------- | :--------------------------------: | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`error`**    |              **Yes**               | `kanon/shell-tamper`, `kanon/primitive-api-mismatch`, `kanon/token-drift`, `kanon/undefined-token`, `kanon/undefined-utility`, `kanon/missing-css-entry`, `kanon/broken-asset`                                                                                                                                                            |
+| **`warn`**     | No (unless `--fail-on-regression`) | `kanon/surface-topology-mismatch`, `kanon/nested-card-entropy`, `kanon/slop-cliche`, `kanon/typographic-entropy`, `kanon/missing-tabular-nums`, `kanon/dark-mode-asymmetry`, `kanon/dark-shadow-elevation`, `kanon/facade-control`, `kanon/shadow-ui`, `kanon/unused-primitive`, `kanon/repeated-arbitrary-value`, `kanon/invalid-ignore` |
+| **`advisory`** |                 No                 | `kanon/optical-radius-mismatch`, `kanon/god-view`, `kanon/state-soup`                                                                                                                                                                                                                                                                     |
+
+### Reasoned Inline Suppressions
+
+When an exception is genuinely intentional, suppress a single site with a mandatory `-- <reason>`:
 
 ```tsx
 // kanon-ignore-next-line kanon/shadow-ui -- native submit button inside payment iframe
 <button type="submit">Pay</button>
 ```
 
-```css
-/* kanon-ignore-next-line kanon/shadow-ui -- legacy print stylesheet card */
-.print-card { ... }
+## Zero-Dependency `stdio` MCP Server & `<80ms` Silent Hooks
+
+`kanon-ui` bundles `@kanon-ui/mcp` with **zero** external MCP SDK bloat (`node:readline` newline-delimited JSON-RPC 2.0), exposing 5 surgical tools:
+
+- **`kanon_architect`**: Compile OKLCH CSS tokens, scaffold locked AppShells, and emit `<350-token` `.kanon/.cache/blueprint.md`.
+- **`kanon_inspect`**: On-demand lookup for any UI primitive, AppShell slot, composite component, or `--css-token`.
+- **`kanon_check`**: `<80ms` file-hash cached incremental AST gate with structured `DiagnosticFix` payloads.
+- **`kanon_autopsy`**: 0–100 Design Fidelity Score & 5-pillar AI Slop breakdown.
+- **`kanon_verify`**: Headless Chromium DOM geometry, hit-target, contrast & density verification + WebP Contact Sheet (requires optional `playwright-core` and optionally `sharp`).
+
+## Full CLI Reference (`npx kanon-ui`)
+
+```bash
+# Agent Harness & Design Compiler (v2)
+npx kanon-ui equip [--surface <surface>] [--canon <id>] [--ide all|claude|cursor]
+npx kanon-ui unequip
+npx kanon-ui architect [--surface <surface>] [--canon <id>] [--hue <0..360>] [--restore-shells]
+npx kanon-ui canon <list|use|add|verify>
+npx kanon-ui unlock [shell] [--relock]
+npx kanon-ui autopsy [--json | --markdown] [--svg [path]]
+npx kanon-ui hook [--agent claude|cursor]
+npx kanon-ui mcp
+npx kanon-ui verify <http-url> [--view <id>] [--json]
+
+# Design-System Governance & CI Gates (100% v0.1 compatible)
+npx kanon-ui init --yes --agents
+npx kanon-ui scan [--write] [--json]
+npx kanon-ui inspect <ComponentOrToken> [--json]
+npx kanon-ui sync [--init-block] [--json]
+npx kanon-ui check [--changed [base]] [--update-baseline] [--fail-on-regression] [--json | --sarif | --html]
 ```
 
-## GitHub Actions (SARIF Inline PR Annotations)
-
-Copy [docs/examples/kanon-ci.yml](docs/examples/kanon-ci.yml) into `.github/workflows/kanon.yml` to run `npx kanon-ui check --sarif` and upload inline findings to GitHub Code Scanning.
-
-## Agent Skill
-
-Point your coding agent to [skills/kanon/SKILL.md](skills/kanon/SKILL.md) (also bundled inside the `kanon-ui` npm package at `dist/skills/kanon/SKILL.md`) for the full closed-loop workflow (`scan --write` → `inspect` → `check --changed --json` → `sync`).
+See [docs/exit-codes.md](docs/exit-codes.md) for the 3-way exit-code contract (`0` / `1` / `2`) and JSON Schemas (`docs/report-schema.json`, `docs/config-schema.json`, `docs/canon-schema.json`).
 
 ## Target Repository Footprint (`.kanon/`)
 
-Kanon keeps the repository root clean with a single directory separating committed contracts from gitignored caches:
-
 ```text
 <your-repo>/
+├── src/components/kanon/    # [committed] zero-dependency RSC-safe TSX Surface AppShells
 └── .kanon/
-    ├── config.json          # [committed] scan paths, rule severities, external token allowlist
-    ├── baseline.json        # [committed] watermarked frozen legacy findings (optional)
-    ├── specs/               # [committed, v0.4] per-view state & component specs
-    ├── assets.json          # [committed, optional] asset manifest contract for @kanon-ui/asset plugin
-    └── .cache/              # [gitignored] derived inventory.json, context.md, HTML reports
+    ├── config.json          # [committed] surface, active canon, paths, rule severities, registry host
+    ├── canon.json           # [committed] locked CanonManifest (100% offline deterministic)
+    ├── lock.json            # [committed] normalized AST structural hashes for locked AppShells
+    ├── baseline.json        # [committed, optional] watermarked frozen legacy findings
+    ├── specs/               # [committed] compiled per-view UI specs (<viewId>.json)
+    └── .cache/              # [gitignored] blueprint.md (<350 tokens), inventory.json, context.md, SVGs & Contact Sheets
 ```
 
-## Roadmap
+## Architecture & Packages
 
-See [ROADMAP.md](ROADMAP.md) for the full milestone plan from `v0.1.1` through `v1.0.0`:
+- **`kanon-ui`** (`packages/cli`): Standalone MIT CLI & bundled MCP server (`commander`, `oxc-parser`, `lightningcss`, `tinyglobby`, `picocolors`, `zod`).
+- **`@kanon-ui/core`** (`packages/core`): Zod v4 schemas, error taxonomy, and Draft 2020-12 JSON Schema generators.
+- **`@kanon-ui/compiler`** (`packages/compiler`): OKLCH gamut/contrast solver, 4 MIT Canons, TSX AppShell templates, AST hash lock, `<350-token` blueprint, offline local Canon resolver.
+- **`@kanon-ui/scanner`** (`packages/scanner`): 22 AST/CSS/Markdown rules, `<80ms` delta cache, SARIF 2.1.0, HTML reports, and `autopsy` engine.
+- **`@kanon-ui/mcp`** (`packages/mcp`): Zero-SDK JSON-RPC 2.0 `stdio` MCP protocol & 5 tool handlers.
+- **`@kanon-ui/verifier`** (`packages/verifier`): Optional live browser DOM geometry oracles (`playwright-core` + `sharp`).
 
-- **M1 (`v0.1.1`)**: `kanon-ui` / `@kanon-ui/*` namespace, Node `^20.19.0 || >=22.12.0` runtime support, Turborepo monorepo discovery & Git-root SARIF, UTF-8 AST offsets, Tailwind v4 `@theme` & dark-scope accuracy.
-- **M2 (`v0.2.0`)**: `kanon/dark-mode-asymmetry`, structural `kanon/shadow-ui` v2 + composite component inventory, `kanon/primitive-api-mismatch`, `kanon/facade-control`.
-- **M3 (`v0.3.0`)**: `<80ms` cached incremental scanner + `kanon hook` / `kanon init --hooks` for Claude Code & Cursor.
-- **M4 (`v0.4.0`)**: `@kanon-ui/verifier` (`playwright-core` + `sharp`) zero-baseline multi-state DOM geometry, WCAG contrast, `ariaSnapshot`, and WebP Contact Sheets.
-- **M5 (`v1.0.0`)**: Public 10+1 OSS Battlefield Corpus (`BENCHMARKS.md`), composite GitHub Action, and `npx skills add` distribution.
+## Contributing & License
 
-## High-Performance Architecture
-
-- **File discovery**: `tinyglobby` (`fdir`)
-- **JS/TS/JSX/Astro AST**: `oxc-parser` (Rust NAPI)
-- **CSS / Tailwind v4**: `lightningcss` (Rust NAPI)
-- **Schemas**: `zod` v4
-- **Build, QA & Release**: `pnpm`, `turbo`, `tsdown`, `oxlint`, `oxfmt`, `vitest`, `knip`, `lefthook`, `@changesets/cli`
-
-## Local Development
-
-```bash
-pnpm install
-pnpm check
-pnpm build
-pnpm pack:smoke
-```
-
-## Contributing
-
-Please read [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md) before opening a pull request. All commits and PR titles must follow English-only Conventional Commits.
-
-## License
+Please read [CONTRIBUTING.md](CONTRIBUTING.md), [ROADMAP.md](ROADMAP.md), and [AGENTS.md](AGENTS.md) before opening a pull request.
 
 [MIT](LICENSE)

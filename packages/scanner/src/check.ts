@@ -8,6 +8,7 @@ import {
   type SourceLocation,
 } from "@kanon-ui/core";
 import { resolvePrimitiveImportPath } from "./context-renderer.js";
+import { evaluateV2Rules, type V2EvaluateContext } from "./v2-rules.js";
 
 const SHADOW_PRIMITIVE_PATTERNS: ReadonlyArray<{ primitive: string; pattern: RegExp }> = [
   { primitive: "card", pattern: /(?:^|-)(?:panel|card)(?:-|$)/ },
@@ -315,6 +316,8 @@ export interface EvaluateOptions {
   expectCssEntry?: boolean;
   /** Missing or out-of-boundary asset entries detected from `.kanon/assets.json`. */
   brokenAssets?: readonly BrokenAssetFinding[];
+  /** Kanon 2.0 active Canon manifest and locked AppShell context. */
+  v2Context?: V2EvaluateContext | undefined;
 }
 
 /**
@@ -852,6 +855,8 @@ export function evaluateRules(
       }
     }
   }
+
+  diagnostics.push(...evaluateV2Rules(inventory, config, primitiveByName, options?.v2Context));
 
   return diagnostics;
 }

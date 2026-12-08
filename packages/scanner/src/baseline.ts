@@ -25,6 +25,14 @@ const COUNT_TRACKED_RULES = new Set([
   "kanon/repeated-arbitrary-value",
   "kanon/shadow-ui",
   "kanon/invalid-ignore",
+  "kanon/surface-topology-mismatch",
+  "kanon/primitive-api-mismatch",
+  "kanon/nested-card-entropy",
+  "kanon/slop-cliche",
+  "kanon/missing-tabular-nums",
+  "kanon/optical-radius-mismatch",
+  "kanon/dark-shadow-elevation",
+  "kanon/facade-control",
 ]);
 
 function createLineReader(rootDir: string | undefined): (relFile: string) => string[] | undefined {

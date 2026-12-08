@@ -1,39 +1,88 @@
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   AssetManifestSchema,
+  assertWithinWorkspace,
+  atomicWriteFile,
+  AutopsyReportSchema,
   BaselineSchema,
+  CanonManifestSchema,
   DiagnosticFixSchema,
   ErrorReportSchema,
+  generateCanonJsonSchema,
+  generateConfigJsonSchema,
   generateReportJsonSchema,
   InvalidIgnoreRecordSchema,
+  isWithinWorkspace,
   KANON_PATHS,
   KanonConfigSchema,
   KanonError,
+  normalizeSurfaceArchetype,
   ReportEnvelopeSchema,
+  ShellLockFileSchema,
   UiSpecSchema,
   UndefinedUtilityRecordSchema,
 } from "./index.js";
+
+const EXPECTED_JSON_SCHEMA_URI = [
+  "https:",
+  "",
+  "json-schema.org",
+  "draft",
+  "2020-12",
+  "schema",
+].join("/");
 
 describe("@kanon-ui/core schemas", () => {
   it("applies provable-only error defaults for minimal kanon config", () => {
     const parsed = KanonConfigSchema.parse({});
     expect(parsed.version).toBe(1);
+    expect(parsed.targetRuntime).toBe("dom-tailwind-v4");
     expect(parsed.surface).toBe("workspace");
+    expect(parsed.shellDir).toBe("src/components/kanon");
+    expect(parsed.compositeDirs).toEqual(["src/components/shared"]);
     expect(parsed.rules.tokenDrift).toBe("error");
     expect(parsed.rules.undefinedToken).toBe("error");
     expect(parsed.rules.missingCssEntry).toBe("error");
     expect(parsed.rules.brokenAsset).toBe("error");
+    expect(parsed.rules.primitiveApiMismatch).toBe("error");
+    expect(parsed.rules.shellTamper).toBe("error");
+    expect(parsed.rules.surfaceTopologyMismatch).toBe("warn");
     expect(parsed.rules.shadowUi).toBe("warn");
+    expect(parsed.rules.nestedCardEntropy).toBe("warn");
+    expect(parsed.rules.slopCliche).toBe("warn");
+    expect(parsed.rules.typographicEntropy).toBe("warn");
+    expect(parsed.rules.missingTabularNums).toBe("warn");
+    expect(parsed.rules.darkModeAsymmetry).toBe("warn");
+    expect(parsed.rules.darkShadowElevation).toBe("warn");
+    expect(parsed.rules.facadeControl).toBe("warn");
     expect(parsed.rules.unusedPrimitives).toBe("warn");
     expect(parsed.rules.repeatedArbitraryValues).toBe("warn");
+    expect(parsed.rules.opticalRadiusMismatch).toBe("advisory");
     expect(parsed.rules.godView).toBe("advisory");
     expect(parsed.rules.stateSoup).toBe("advisory");
     expect(KANON_PATHS.baseline).toBe(".kanon/baseline.json");
+    expect(KANON_PATHS.canon).toBe(".kanon/canon.json");
+    expect(KANON_PATHS.lock).toBe(".kanon/lock.json");
+    expect(KANON_PATHS.blueprint).toBe(".kanon/.cache/blueprint.md");
     expect(KANON_PATHS.cacheDir).toBe(".kanon/.cache");
     expect(KANON_PATHS.reportHtml).toBe(".kanon/.cache/report.html");
     expect("tokens" in KANON_PATHS).toBe(false);
     expect("presetsDir" in KANON_PATHS).toBe(false);
     expect("report" in KANON_PATHS).toBe(false);
+  });
+
+  it("normalizes both legacy v0.1 surfaces and v2 surface archetypes", () => {
+    expect(normalizeSurfaceArchetype("desktop-app")).toBe("desktop-app");
+    expect(normalizeSurfaceArchetype("mobile-app")).toBe("mobile-app");
+    expect(normalizeSurfaceArchetype("mobile")).toBe("mobile-app");
+    expect(normalizeSurfaceArchetype("workspace")).toBe("dense-workspace");
+    expect(normalizeSurfaceArchetype("admin")).toBe("dense-workspace");
+    expect(normalizeSurfaceArchetype("dense-workspace")).toBe("dense-workspace");
+    expect(normalizeSurfaceArchetype("marketing")).toBe("editorial-web");
+    expect(normalizeSurfaceArchetype("editorial-web")).toBe("editorial-web");
   });
 
   it("validates a structured ui spec with component mapping and state matrix", () => {
@@ -78,10 +127,125 @@ describe("@kanon-ui/core schemas", () => {
     expect(result.success).toBe(false);
   });
 
-  it("parses empty asset manifests and baselines cleanly", () => {
+  it("parses empty asset manifests, shell locks, canons, autopsy reports, and baselines cleanly", () => {
     const manifest = AssetManifestSchema.parse({});
     expect(manifest.version).toBe(1);
     expect(manifest.assets).toEqual([]);
+
+    const lock = ShellLockFileSchema.parse({
+      shells: [
+        {
+          shellId: "desktop-window-shell",
+          file: "src/components/kanon/desktop-window-shell.tsx",
+          surface: "desktop-app",
+          topology: "rail-sidebar-canvas-inspector",
+          canonId: "linear-precision",
+          requiredSlots: ["Titlebar", "Body", "Sidebar", "Canvas", "StatusBar"],
+          lockedRootClasses: ["h-dvh", "w-screen", "overflow-hidden"],
+          structuralAstHash: "a".repeat(64),
+          lockedAt: "2026-12-08T00:00:00.000Z",
+        },
+      ],
+    });
+    expect(lock.shells[0]?.unlockedByHuman).toBe(false);
+
+    const canon = CanonManifestSchema.parse({
+      id: "linear-precision",
+      name: "Linear Precision",
+      tagline: "High-density dark-first workspace physics",
+      recommendedSurfaces: ["dense-workspace", "desktop-app"],
+      defaultTopology: "sidebar-master-detail",
+      defaultDensity: "compact",
+      defaultColorScheme: "dark-first",
+      colors: {
+        neutralHue: 264,
+        neutralChroma: 0.006,
+        primaryHue: 262,
+        primaryChroma: 0.175,
+        lightSurfaceLadder: [0.985, 0.965, 0.942, 0.995],
+        darkSurfaceLadder: [0.135, 0.162, 0.192, 0.22],
+        borderLightnessDelta: [0.055, 0.125],
+        minContrast: [10.5, 4.8, 3.2],
+      },
+      typography: {
+        fontSans: "Inter, sans-serif",
+        fontMono: "JetBrains Mono, monospace",
+        baseSizePx: 13,
+        scaleRatio: 1.125,
+      },
+      spatial: {
+        controlHeightPx: 28,
+        minHitTargetPx: 28,
+        baseRadiusPx: 6,
+        darkElevationStrategy: "luminance-hairline",
+      },
+      tasteDirectives: [
+        "Use 1px hairline borders and luminance steps.",
+        "Anchor actions in compact 28px toolbars.",
+        "Enforce tabular-nums on every metric.",
+      ],
+      bannedPatterns: [
+        "No nested Card-in-Card containers.",
+        "No marketing hero banners in app routes.",
+      ],
+      provenance: {
+        source: "builtin",
+        version: "0.2.0",
+      },
+    });
+    expect(canon.targetRuntime).toBe("dom-tailwind-v4");
+
+    const autopsy = AutopsyReportSchema.parse({
+      schemaVersion: 1,
+      scannedAt: "2026-12-08T00:00:00.000Z",
+      durationMs: 42,
+      inferredSurface: "desktop-app",
+      detectedLandingPageLeak: true,
+      fidelityScore: 48,
+      slopIndexPercent: 52,
+      grade: "D",
+      verdict: "Heavy AI Slop detected",
+      pillars: [
+        {
+          id: "surface-physics",
+          label: "Surface Physics",
+          weight: 0.25,
+          score: 30,
+          deductions: [],
+        },
+        {
+          id: "token-elevation",
+          label: "Token & Elevation",
+          weight: 0.2,
+          score: 60,
+          deductions: [],
+        },
+        {
+          id: "structural-hygiene",
+          label: "Structural Hygiene",
+          weight: 0.2,
+          score: 45,
+          deductions: [],
+        },
+        {
+          id: "typographic-spatial",
+          label: "Typographic & Spatial",
+          weight: 0.2,
+          score: 50,
+          deductions: [],
+        },
+        {
+          id: "interaction-honesty",
+          label: "Interaction Honesty",
+          weight: 0.15,
+          score: 65,
+          deductions: [],
+        },
+      ],
+      topFindings: [],
+      recommendedCommand: "npx kanon-ui equip",
+    });
+    expect(autopsy.grade).toBe("D");
 
     const baseline = BaselineSchema.parse({
       updatedAt: "2026-11-29T00:00:00.000Z",
@@ -133,16 +297,20 @@ describe("@kanon-ui/core schemas", () => {
     expect(ReportEnvelopeSchema.parse(errorReport)).toEqual(errorReport);
 
     const schema = generateReportJsonSchema();
-    expect(schema["$schema"]).toBe("https://json-schema.org/draft/2020-12/schema");
+    expect(schema["$schema"]).toBe(EXPECTED_JSON_SCHEMA_URI);
     expect(Array.isArray(schema["anyOf"])).toBe(true);
+
+    const canonSchema = generateCanonJsonSchema();
+    expect(canonSchema["$schema"]).toBe(EXPECTED_JSON_SCHEMA_URI);
+    const configSchema = generateConfigJsonSchema();
+    expect(configSchema["$schema"]).toBe(EXPECTED_JSON_SCHEMA_URI);
   });
 
-  it("enforces discriminated-union DiagnosticFixSchema and default rules", () => {
+  it("enforces discriminated-union DiagnosticFixSchema including v2 shell and unwrap fixes", () => {
     const parsed = KanonConfigSchema.parse({});
     expect(parsed.rules.undefinedUtility).toBe("error");
     expect(parsed.rules.invalidIgnore).toBe("warn");
 
-    // Rejects prose with spaces in `replace.replacement`
     expect(
       DiagnosticFixSchema.safeParse({
         kind: "replace",
@@ -152,7 +320,6 @@ describe("@kanon-ui/core schemas", () => {
       }).success,
     ).toBe(false);
 
-    // Accepts literal replacement without whitespace
     expect(
       DiagnosticFixSchema.safeParse({
         kind: "add-import-and-replace",
@@ -163,7 +330,29 @@ describe("@kanon-ui/core schemas", () => {
       }).success,
     ).toBe(true);
 
-    // Accepts define-token with candidates
+    expect(
+      DiagnosticFixSchema.safeParse({
+        kind: "wrap-in-shell",
+        summary: "Wrap route in DesktopWindowShell",
+        shellId: "desktop-window-shell",
+        import: {
+          source: "@/components/kanon/desktop-window-shell",
+          named: ["DesktopWindowShell"],
+        },
+        requiredSlots: ["Titlebar", "Body", "Canvas", "StatusBar"],
+      }).success,
+    ).toBe(true);
+
+    expect(
+      DiagnosticFixSchema.safeParse({
+        kind: "unwrap-container",
+        summary: "Unwrap nested Card",
+        outerLine: 12,
+        innerLine: 18,
+        recommendedSeparator: "hairline-border-b",
+      }).success,
+    ).toBe(true);
+
     expect(
       DiagnosticFixSchema.safeParse({
         kind: "define-token",
@@ -175,14 +364,12 @@ describe("@kanon-ui/core schemas", () => {
       }).success,
     ).toBe(true);
 
-    // Rejects empty path fields and absolute config.root at trust boundary
     expect(KanonConfigSchema.safeParse({ cssEntry: "" }).success).toBe(false);
     expect(KanonConfigSchema.safeParse({ uiDir: "   " }).success).toBe(false);
     expect(KanonConfigSchema.safeParse({ root: "/" }).success).toBe(false);
     expect(KanonConfigSchema.safeParse({ root: "C:\\repo" }).success).toBe(false);
     expect(KanonConfigSchema.safeParse({ root: "apps/web" }).success).toBe(true);
 
-    // Validates candidateTokens and missing-rule invalid ignore reason
     expect(
       UndefinedUtilityRecordSchema.safeParse({
         utility: "text-primry",
@@ -202,5 +389,30 @@ describe("@kanon-ui/core schemas", () => {
         reason: "missing-rule",
       }).success,
     ).toBe(true);
+  });
+
+  it("enforces workspace boundary including root-level atomic writes and dangling symlinks", () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "kanon-core-boundary-"));
+    const outside = mkdtempSync(path.join(os.tmpdir(), "kanon-core-outside-"));
+    try {
+      // Writing directly inside workspaceRoot (dir === workspaceRoot) must succeed
+      const rootFile = path.join(tmp, "global.css");
+      atomicWriteFile(tmp, rootFile, ":root { --bg: #fff; }\n", "root css");
+      expect(readFileSync(rootFile, "utf8")).toContain("--bg");
+
+      // Root dir is rejected for file target, allowed when allowRoot: true
+      expect(isWithinWorkspace(tmp, tmp)).toBe(false);
+      expect(isWithinWorkspace(tmp, tmp, { allowRoot: true })).toBe(true);
+      expect(() => assertWithinWorkspace(tmp, path.join(outside, "evil.css"))).toThrow(KanonError);
+
+      // Dangling symlink inside workspace pointing outside must be blocked
+      const danglingLink = path.join(tmp, "escape-link");
+      symlinkSync(path.join(outside, "nonexistent-target.css"), danglingLink);
+      expect(isWithinWorkspace(tmp, danglingLink)).toBe(false);
+      expect(() => assertWithinWorkspace(tmp, danglingLink, "symlink")).toThrow(KanonError);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });
