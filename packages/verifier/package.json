@@ -1,0 +1,32 @@
+{
+  "name": "@kanon-ui/verifier",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@kanon-ui/core": "workspace:*"
+  },
+  "peerDependencies": {
+    "playwright-core": ">=1.48.0",
+    "sharp": ">=0.33.0"
+  },
+  "peerDependenciesMeta": {
+    "playwright-core": {
+      "optional": true
+    },
+    "sharp": {
+      "optional": true
+    }
+  }
+}
