@@ -25,9 +25,8 @@ function normalizeRelPosix(p: string): string {
 }
 
 /**
- * Resolves the canonical import specifier an AI agent should use for an installed UI primitive.
- * Prefers configured `uiImportAliases[0]` (e.g. `@/components/ui/button`, `@acme/ui/button`)
- * and falls back to the repository-relative path without file extension.
+ * Resolves the canonical import specifier an AI agent should use for an installed UI primitive,
+ * Surface AppShell, or composite component.
  */
 export function resolvePrimitiveImportPath(
   primFile: string,
@@ -45,6 +44,11 @@ export function resolvePrimitiveImportPath(
     return `${primaryAlias}/${relInsideUi}`;
   }
 
+  if (primaryAlias.startsWith("@/")) {
+    const withoutSrc = normFile.replace(/^src\//, "");
+    return `@/${withoutSrc}`;
+  }
+
   const baseName = normFile.split("/").pop() ?? normFile;
   return `${primaryAlias}/${baseName}`;
 }
@@ -55,7 +59,6 @@ export function resolvePrimitiveImportPath(
 export function classifyTokenGroup(tokenName: string): TokenSemanticGroup {
   const lower = tokenName.toLowerCase();
 
-  // Typography first so `--text-sm` / `--font-sans` don't get bucketed as text colors
   if (
     /^--(?:font|leading|tracking|line-height|letter-spacing|type)(?:-|$)/.test(lower) ||
     /^--text-(?:2xs|xs|sm|base|md|lg|xl|\d)/.test(lower)
@@ -72,7 +75,6 @@ export function classifyTokenGroup(tokenName: string): TokenSemanticGroup {
     return "Radius & Spacing";
   }
 
-  // Foreground/text/border/ring tokens on surface names (e.g. `--card-foreground`) belong under Color
   const isForegroundOrStroke =
     /(?:^|-)(?:foreground|fg|text|border|ring|outline|ink|stroke|fill)(?:-|$)/.test(lower);
   if (
@@ -126,10 +128,41 @@ export function renderContextMarkdown(
     `- **Root**: \`${inventory.root}\``,
     `- **Scanned**: ${inventory.files.length} files, ${inventory.primitives.length} UI primitives (${used.length} used / ${unused.length} unused), ${inventory.cssTokens.length} CSS tokens (${inventory.durationMs}ms)`,
     `- **Findings**: ${errorCount} error(s), ${warnCount} warning(s), ${advisoryCount} advisory note(s)`,
-    "",
-    "## Installed UI Primitives",
-    "",
   ];
+
+  if (inventory.shells && inventory.shells.length > 0) {
+    lines.push("", "## Surface AppShells", "");
+    lines.push(
+      "| Shell | Import | Exports | Slots | Usages |",
+      "| :--- | :--- | :--- | :--- | ---: |",
+    );
+    for (const sh of inventory.shells) {
+      const importPath = sh.importSpecifier ?? resolvePrimitiveImportPath(sh.file, config);
+      const expStr = sh.exports.length > 0 ? escapeCell(sh.exports.join(", ")) : "-";
+      const slotStr = sh.slots && sh.slots.length > 0 ? escapeCell(sh.slots.join(", ")) : "-";
+      lines.push(
+        `| \`${escapeCell(sh.name)}\` | \`${escapeCell(importPath)}\` | ${expStr} | ${slotStr} | ${sh.usageCount} |`,
+      );
+    }
+  }
+
+  if (inventory.composites && inventory.composites.length > 0) {
+    lines.push("", "## Composite Components", "");
+    lines.push(
+      "| Component | Import | Exports | Slots | Usages |",
+      "| :--- | :--- | :--- | :--- | ---: |",
+    );
+    for (const comp of inventory.composites) {
+      const importPath = comp.importSpecifier ?? resolvePrimitiveImportPath(comp.file, config);
+      const expStr = comp.exports.length > 0 ? escapeCell(comp.exports.join(", ")) : "-";
+      const slotStr = comp.slots && comp.slots.length > 0 ? escapeCell(comp.slots.join(", ")) : "-";
+      lines.push(
+        `| \`${escapeCell(comp.name)}\` | \`${escapeCell(importPath)}\` | ${expStr} | ${slotStr} | ${comp.usageCount} |`,
+      );
+    }
+  }
+
+  lines.push("", "## Installed UI Primitives", "");
 
   if (inventory.primitives.length === 0) {
     lines.push("_No installed UI primitives detected._");
