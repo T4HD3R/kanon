@@ -12,7 +12,13 @@ export default defineConfig({
   dts: true,
   clean: true,
   deps: {
-    alwaysBundle: ["@kanon-ui/core", "@kanon-ui/scanner"],
+    alwaysBundle: [
+      "@kanon-ui/core",
+      "@kanon-ui/compiler",
+      "@kanon-ui/scanner",
+      "@kanon-ui/verifier",
+      "@kanon-ui/mcp",
+    ],
     onlyBundle: false,
   },
   copy: [{ from: "../../skills/kanon/SKILL.md", to: "dist/skills/kanon" }],
