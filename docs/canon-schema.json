@@ -1,0 +1,373 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "default": 1,
+      "type": "number",
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9-]+$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "tagline": {
+      "type": "string",
+      "minLength": 1
+    },
+    "targetRuntime": {
+      "default": "dom-tailwind-v4",
+      "type": "string",
+      "enum": ["dom-tailwind-v4", "rn-nativewind"]
+    },
+    "recommendedSurfaces": {
+      "minItems": 1,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["desktop-app", "mobile-app", "dense-workspace", "editorial-web"]
+      }
+    },
+    "defaultTopology": {
+      "type": "string",
+      "enum": [
+        "rail-sidebar-canvas-inspector",
+        "sidebar-master-detail",
+        "command-table-drawer",
+        "mobile-tab-stack-sheet",
+        "editorial-asymmetric-grid"
+      ]
+    },
+    "defaultDensity": {
+      "type": "string",
+      "enum": ["compact", "comfortable", "spacious"]
+    },
+    "defaultColorScheme": {
+      "type": "string",
+      "enum": ["dark-first", "light-first", "adaptive"]
+    },
+    "colors": {
+      "type": "object",
+      "properties": {
+        "neutralHue": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 360
+        },
+        "neutralChroma": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.05
+        },
+        "primaryHue": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 360
+        },
+        "primaryChroma": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 0.35
+        },
+        "lightSurfaceLadder": {
+          "type": "array",
+          "prefixItems": [
+            {
+              "type": "number",
+              "minimum": 0.85,
+              "maximum": 1
+            },
+            {
+              "type": "number",
+              "minimum": 0.85,
+              "maximum": 1
+            },
+            {
+              "type": "number",
+              "minimum": 0.8,
+              "maximum": 1
+            },
+            {
+              "type": "number",
+              "minimum": 0.9,
+              "maximum": 1
+            }
+          ],
+          "items": false,
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "darkSurfaceLadder": {
+          "type": "array",
+          "prefixItems": [
+            {
+              "type": "number",
+              "minimum": 0.08,
+              "maximum": 0.25
+            },
+            {
+              "type": "number",
+              "minimum": 0.1,
+              "maximum": 0.28
+            },
+            {
+              "type": "number",
+              "minimum": 0.12,
+              "maximum": 0.32
+            },
+            {
+              "type": "number",
+              "minimum": 0.14,
+              "maximum": 0.36
+            }
+          ],
+          "items": false,
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "borderLightnessDelta": {
+          "type": "array",
+          "prefixItems": [
+            {
+              "type": "number",
+              "minimum": 0.03,
+              "maximum": 0.2
+            },
+            {
+              "type": "number",
+              "minimum": 0.08,
+              "maximum": 0.35
+            }
+          ],
+          "items": false,
+          "minItems": 2,
+          "maxItems": 2
+        },
+        "minContrast": {
+          "type": "array",
+          "prefixItems": [
+            {
+              "type": "number",
+              "minimum": 4.5,
+              "maximum": 21
+            },
+            {
+              "type": "number",
+              "minimum": 3,
+              "maximum": 21
+            },
+            {
+              "type": "number",
+              "minimum": 3,
+              "maximum": 21
+            }
+          ],
+          "items": false,
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "semanticHues": {
+          "default": {
+            "success": 148,
+            "warning": 78,
+            "danger": 26,
+            "info": 248
+          },
+          "type": "object",
+          "properties": {
+            "success": {
+              "default": 148,
+              "type": "number",
+              "minimum": 0,
+              "maximum": 360
+            },
+            "warning": {
+              "default": 78,
+              "type": "number",
+              "minimum": 0,
+              "maximum": 360
+            },
+            "danger": {
+              "default": 26,
+              "type": "number",
+              "minimum": 0,
+              "maximum": 360
+            },
+            "info": {
+              "default": 248,
+              "type": "number",
+              "minimum": 0,
+              "maximum": 360
+            }
+          },
+          "required": ["success", "warning", "danger", "info"],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "neutralHue",
+        "neutralChroma",
+        "primaryHue",
+        "primaryChroma",
+        "lightSurfaceLadder",
+        "darkSurfaceLadder",
+        "borderLightnessDelta",
+        "minContrast",
+        "semanticHues"
+      ],
+      "additionalProperties": false
+    },
+    "typography": {
+      "type": "object",
+      "properties": {
+        "fontSans": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fontMono": {
+          "type": "string",
+          "minLength": 1
+        },
+        "fontDisplay": {
+          "type": "string",
+          "minLength": 1
+        },
+        "baseSizePx": {
+          "type": "number",
+          "minimum": 11,
+          "maximum": 18
+        },
+        "scaleRatio": {
+          "type": "number",
+          "minimum": 1.06,
+          "maximum": 1.5
+        },
+        "maxSizesPerComponent": {
+          "default": 4,
+          "type": "integer",
+          "minimum": 3,
+          "maximum": 6
+        },
+        "requireTabularNumsOnMetrics": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "fontSans",
+        "fontMono",
+        "baseSizePx",
+        "scaleRatio",
+        "maxSizesPerComponent",
+        "requireTabularNumsOnMetrics"
+      ],
+      "additionalProperties": false
+    },
+    "spatial": {
+      "type": "object",
+      "properties": {
+        "gridUnitPx": {
+          "default": 4,
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 8
+        },
+        "controlHeightPx": {
+          "type": "integer",
+          "minimum": 24,
+          "maximum": 56
+        },
+        "minHitTargetPx": {
+          "type": "integer",
+          "minimum": 24,
+          "maximum": 56
+        },
+        "baseRadiusPx": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 24
+        },
+        "darkElevationStrategy": {
+          "type": "string",
+          "enum": ["luminance-hairline", "tinted-border", "ambient-shadow"]
+        },
+        "maxBorderedCardNestingDepth": {
+          "default": 1,
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3
+        }
+      },
+      "required": [
+        "gridUnitPx",
+        "controlHeightPx",
+        "minHitTargetPx",
+        "baseRadiusPx",
+        "darkElevationStrategy",
+        "maxBorderedCardNestingDepth"
+      ],
+      "additionalProperties": false
+    },
+    "tasteDirectives": {
+      "minItems": 3,
+      "maxItems": 8,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "bannedPatterns": {
+      "minItems": 2,
+      "maxItems": 8,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": ["builtin", "local"]
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": ["source", "version"],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "id",
+    "name",
+    "tagline",
+    "targetRuntime",
+    "recommendedSurfaces",
+    "defaultTopology",
+    "defaultDensity",
+    "defaultColorScheme",
+    "colors",
+    "typography",
+    "spatial",
+    "tasteDirectives",
+    "bannedPatterns",
+    "provenance"
+  ],
+  "additionalProperties": false,
+  "$id": "https://github.com/T4HD3R/kanon/blob/main/docs/canon-schema.json",
+  "title": "Kanon Design Canon Manifest (.kanon/canon.json)",
+  "description": "Perceptual OKLCH color curves, typographic rhythm, spatial physics, and provenance for a Kanon Design Canon."
+}

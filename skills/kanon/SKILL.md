@@ -1,53 +1,30 @@
 ---
 name: kanon
-description: Keep AI coding agents faithful to an existing design system. Enforces repo-aware primitive reuse, semantic token fidelity, incremental diff checks, on-demand inspection, and structured self-fixes via the Kanon CLI.
+description: Deterministic Design Compiler, Surface Physics Engine, and Anti-Slop UI Harness. Use before creating or editing any frontend UI, desktop app, mobile app, workspace, or web page.
 ---
 
-# Kanon Workflow
+# Kanon Design Compiler Workflow
 
-Use this skill whenever creating or modifying production UI in a repository managed by Kanon (`.kanon/`) or using `React + TypeScript + Tailwind CSS v4 + shadcn/ui`.
+## 1. Architect Before Writing UI Code (Mandatory on New Apps / Views)
 
-## Closed-Loop Gate Order
+- Never translate a natural-language UI prompt directly into Landing-Page JSX.
+- First call MCP tool `kanon_architect` (or `npx kanon-ui architect --surface <desktop-app|dense-workspace|mobile-app|editorial-web> --canon <id>`).
+- Read `.kanon/.cache/blueprint.md` (`<350 tokens`) and compose the generated locked AppShell from `src/components/kanon/*` using its named slots (`Titlebar`, `Sidebar`, `Canvas`, `StatusBar`, `ThumbTabBar`, etc.).
+- Never delete or bypass locked AppShell viewport classes (`.kanon/lock.json` enforces `kanon/shell-tamper`).
 
-### 1. Sync & Read Design Context First
+## 2. Inspect Installed Primitives & Tokens on Demand
 
-- Run `npx kanon-ui scan --write` and read `.kanon/.cache/context.md` before designing or editing UI code.
-- `context.md` lists every installed primitive with its exact import path, exports, and variants, plus every CSS token grouped semantically (`Surface`, `Color`, `Typography`, `Radius & Spacing`, `Other`).
-- Never guess installed component names, variant props, or `--token` names from memory.
+- Call `kanon_inspect` (or `npx kanon-ui inspect <ComponentOrToken>`) before wiring primitives, AppShells, or CSS custom properties.
+- Reuse every matching primitive in `uiDir` and `compositeDirs`; never hand-roll raw `<button>`, `<input>`, `<table>`, or `fixed inset-0` modals.
 
-### 2. Inspect Primitives & Tokens on Demand
+## 3. Obey Anti-Slop Aesthetic & Surface Physics
 
-- Before wiring a specific component or custom property, run `npx kanon-ui inspect <target>` instead of loading full JSON inventories:
-  - Primitive by name or exported symbol: `npx kanon-ui inspect button` or `npx kanon-ui inspect CardHeader`
-  - CSS token (including `@theme`-mapped Tailwind utility usages): `npx kanon-ui inspect --primary`
-  - Machine-readable output: append `--json`
+- Zero marketing Hero banners (`py-20`, centered `text-5xl`), 3-card feature grids, or web footers inside `desktop-app`, `dense-workspace`, or `mobile-app`.
+- Max bordered-card nesting depth = `1` (never nest `<Card>` inside `<Card>`; divide inner sections with `border-b border-border` hairlines or `bg-surface-2` luminance steps).
+- Add `tabular-nums` to all numeric metrics, counters, timestamps, prices, and table columns.
+- Model explicit `loading`, `empty`, `error`, and `ready` states; never ship no-op `onClick={() => {}}` facade controls.
 
-### 3. Implement Faithfully to Repository Source of Truth
+## 4. Self-Heal via `<80ms` Gate
 
-- Map every interactive region to installed primitives (`uiDir`) using the import path shown in `context.md` / `inspect`.
-- Reference only defined CSS tokens and valid Tailwind `@theme` utilities; when a visual mockup conflicts with repository tokens, follow repository tokens (or explicitly update the CSS source of truth first).
-- Act on `advisory` signals (`kanon/god-view`, `kanon/state-soup`) proactively by decomposing large views and modeling explicit view states (`idle | loading | empty | error | ready`).
-- For rare, genuinely intentional exceptions, add an explicit reasoned inline ignore (never omit `-- <reason>`, or `kanon/invalid-ignore` will warn):
-  - TSX/JS: `// kanon-ignore-next-line kanon/shadow-ui -- <concrete reason>`
-  - CSS: `/* kanon-ignore-next-line kanon/shadow-ui -- <concrete reason> */`
-
-### 4. Verify Incrementally & Apply Structured Fixes
-
-- During iteration, run the fast Git-incremental gate:
-  ```bash
-  npx kanon-ui check --changed --json
-  ```
-- Inspect every returned diagnostic and apply its structured `fix` (discriminated by `fix.kind`: `run-command`, `define-token`, `replace`, `add-import-and-replace`, `review`, or `refactor`):
-  - **`kanon/token-drift`**: Run `npx kanon-ui sync` (updates managed `<!-- kanon:tokens:start/end -->` blocks or drifted inline rows in `DESIGN.md` and refreshes `.kanon/.cache/`).
-  - **`kanon/undefined-token` / `kanon/undefined-utility`**: Replace with a valid semantic token or candidate from `fix.candidates`, or define `fix.target` in `fix.file` (`fix.block`).
-  - **`kanon/shadow-ui` / `kanon/repeated-arbitrary-value`**: Replace with the suggested installed primitive (`fix.import` + `fix.replacement`) or `@theme` token across all listed `locations`.
-  - **`kanon/unused-primitive`**: Treated as `fix.kind: "review"` — verify whether it is kept for future use or referenced dynamically before ever removing it.
-- Before finishing or opening a PR, run the full check alongside single-file linting and typechecking:
-  ```bash
-  npx kanon-ui check
-  ```
-
-### 5. Never Hand-Edit Derived Caches
-
-- `.kanon/.cache/*` (`inventory.json`, `context.md`, HTML reports) is strictly derived and gitignored.
-- Always edit source CSS/components/docs and regenerate with `npx kanon-ui scan --write` or `npx kanon-ui sync`.
+- Run `kanon_check` (`npx kanon-ui check --changed --json`) after UI edits and apply every returned `fix` object before finishing.
+- Never hand-edit derived files under `.kanon/.cache/*`.

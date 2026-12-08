@@ -1,8 +1,5 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/T4HD3R/kanon/blob/main/docs/report-schema.json",
-  "title": "Kanon Check Report & Error Envelope (schemaVersion 1)",
-  "description": "Machine-readable JSON output emitted by `kanon check --json` (CheckReport on exit 0/1, ErrorReport on exit 2).",
   "anyOf": [
     {
       "type": "object",
@@ -282,7 +279,7 @@
                       },
                       "block": {
                         "type": "string",
-                        "enum": [":root", "@theme", "@theme inline"]
+                        "enum": [":root", ".dark", "@theme", "@theme inline"]
                       },
                       "candidates": {
                         "type": "array",
@@ -429,10 +426,90 @@
                       },
                       "block": {
                         "type": "string",
-                        "enum": [":root", "@theme", "@theme inline"]
+                        "enum": [":root", ".dark", "@theme", "@theme inline"]
                       }
                     },
                     "required": ["kind", "summary"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "wrap-in-shell"
+                      },
+                      "summary": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "shellId": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "import": {
+                        "type": "object",
+                        "properties": {
+                          "source": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "named": {
+                            "minItems": 1,
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "minLength": 1
+                            }
+                          }
+                        },
+                        "required": ["source", "named"],
+                        "additionalProperties": false
+                      },
+                      "requiredSlots": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        }
+                      }
+                    },
+                    "required": ["kind", "summary", "shellId", "import", "requiredSlots"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
+                        "const": "unwrap-container"
+                      },
+                      "summary": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "outerLine": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "innerLine": {
+                        "type": "integer",
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "recommendedSeparator": {
+                        "type": "string",
+                        "enum": ["hairline-border-b", "surface-luminance-step", "spacing-gap"]
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "summary",
+                      "outerLine",
+                      "innerLine",
+                      "recommendedSeparator"
+                    ],
                     "additionalProperties": false
                   }
                 ]
@@ -469,6 +546,12 @@
                 "KANON_CONFLICTING_FLAGS",
                 "KANON_INVALID_CONFIG",
                 "KANON_INVALID_BASELINE",
+                "KANON_INVALID_CANON",
+                "KANON_INVALID_LOCK",
+                "KANON_SHELL_LOCKED",
+                "KANON_VERIFIER_NOT_INSTALLED",
+                "KANON_UNSAFE_URL",
+                "KANON_PATH_OUTSIDE_WORKSPACE",
                 "KANON_RUNTIME_ERROR"
               ]
             },
@@ -488,5 +571,8 @@
       "required": ["schemaVersion", "error"],
       "additionalProperties": false
     }
-  ]
+  ],
+  "$id": "https://github.com/T4HD3R/kanon/blob/main/docs/report-schema.json",
+  "title": "Kanon Check Report & Error Envelope (schemaVersion 1)",
+  "description": "Machine-readable JSON output emitted by `kanon check --json` (CheckReport on exit 0/1, ErrorReport on exit 2)."
 }

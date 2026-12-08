@@ -56,6 +56,13 @@ const REPOS = [
       const undefUtil = report.diagnostics.filter((d) => d.ruleId === "kanon/undefined-utility");
       assertZero("next-shadcn-dashboard-starter undefined-token", undefTok);
       assertZero("next-shadcn-dashboard-starter undefined-utility", undefUtil);
+      const primMismatch = report.diagnostics.filter(
+        (d) => d.ruleId === "kanon/primitive-api-mismatch",
+      );
+      assertZero(
+        "next-shadcn-dashboard-starter primitive-api-mismatch (Sidebar variant)",
+        primMismatch,
+      );
 
       const unusedNames = new Set(
         report.diagnostics
@@ -96,6 +103,10 @@ const REPOS = [
       const undefUtil = report.diagnostics.filter((d) => d.ruleId === "kanon/undefined-utility");
       assertZero("saas-starter undefined-token", undefTok);
       assertZero("saas-starter undefined-utility", undefUtil);
+      assertZero(
+        "saas-starter CI-blocking errors",
+        report.diagnostics.filter((d) => d.severity === "error"),
+      );
 
       const shadowLocations = report.diagnostics
         .filter((d) => d.ruleId === "kanon/shadow-ui")
